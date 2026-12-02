@@ -1,6 +1,6 @@
 # ExamGuard (`local_examguard`)
 
-**Version:** 1.2.0 | **Compatibility:** Moodle 4.4 – 4.5 | **License:** GNU GPL v3.0 or later
+**Version:** 1.2.2 | **Compatibility:** Moodle 4.4 – 4.5 | **License:** GNU GPL v3.0 or later
 
 ExamGuard is a server-enforced anti-cheating and proctoring monitor for Moodle quiz attempts. It activates strictly on `/mod/quiz/attempt.php` for quizzes where ExamGuard is enabled, and ships as plain PHP, CSS, and vanilla ES5 JavaScript — no Node/Grunt build step is required.
 
@@ -155,6 +155,15 @@ Proctors and administrators can open the dashboard from three scopes:
 ---
 
 ## Changelog
+
+### v1.2.2 (Build: 20261202)
+- **Multi-Node Load Balancer & Concurrency Hardening:** Added `READ_ONLY_SESSION` + early `\core\session\manager::write_close()` in `ajax.php`/`ajax_handler.php` so ExamGuard requests never block `processattempt.php` or quiz autosave; wrapped `record_violation()` and `reset_attempt_penalty()` in Moodle distributed per-attempt locks (`\core\lock\lock_config`) with proper delegated transaction rollback; added hot-query database indexes (`quizid_timecreated`, `courseid_timecreated`, `quizid_penaltyuntil`, `courseid_penaltyuntil`, `timemodified`).
+- **Security & Access Control:** Enforced strict client `eventtype` whitelisting (blocking forged `manualreset`/`manualunlock` events), enforced global/per-quiz `enabled` switches across all AJAX endpoints, hardened `resetpenalty` scope & context fallback, escaped `fullname()` consistently, and capped `meta` payload size while widening stored client diagnostics to 1024 chars.
+- **Backup/Restore & Lifecycle:** Added Moodle 2 backup/restore plugins (`backup/moodle2/`) so duplicating, importing, or restoring a quiz preserves `local_examguard_quiz` settings, plus `course_module_deleted` observer cleanup and fixed 7 missing `*_help` strings and global default propagation (`penaltyseconds`, `freezetimermax`).
+- **Frontend Anti-Bypass & Mobile Hardening (`js/guard.js`):** Closed the 10-second `touchstart`/`mousedown` drag-cancel navigation bypass and restricted `<a>` nav matching strictly to internal quiz links; closed the offline/Airplane Mode provisional-lock queue drop bypass; migrated DOM Question Swapping to live `DocumentFragment` detachment (preserving inline inputs, `ddwtos`, MathJax, and media) with idempotent ZWSP obfuscation; hardened BFCache (`pageshow`) and cancelled `beforeunload` lease recovery; added memoized iPadOS (`Macintosh` + `maxTouchPoints > 1`) detection; eliminated 1-second watermark MutationObserver churn and fixed 4K/ultrawide watermark scaling.
+
+### v1.2.1 (Build: 20261202)
+- Fixed mobile auto-relock loop after countdown unlock by making `windowblur` strictly edge-triggered (`wasFocused` + `hasUserInteracted`), disabling the 200ms focus watchdog on mobile browsers while keeping `visibilitychange` (`tabswitch`) 100% strict, and extending slow load-balancer navigation tolerance (`FORM_NAV_GRACE_MS = 8000ms` cleared on `document.readyState === 'complete'`).
 
 ### v1.2.0 (Build: 20261126)
 - Added anti-snowball penalty protection (Lock-Pause rule, edge-triggered focus watchdog, and `maxpenaltyseconds` hard cap synced with freeze timer).

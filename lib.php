@@ -55,7 +55,8 @@ function local_examguard_before_footer() {
  * @param context $context course context.
  */
 function local_examguard_extend_navigation_course($navigation, $course, $context) {
-    if (!has_capability('local/examguard:viewreport', $context)) {
+    if (!has_capability('local/examguard:viewreport', $context)
+            && !has_capability('local/examguard:manage', $context)) {
         return;
     }
 
@@ -162,16 +163,23 @@ function local_examguard_coursemodule_standard_elements($formwrapper, $mform) {
     $mform->setType('examguard_enabled', PARAM_INT);
 
     // ── penaltyseconds ───────────────────────────────────────────────────
+    $defaultpenalty = \local_examguard\penalty_manager::setting_int(
+        'penaltyseconds',
+        \local_examguard\penalty_manager::DEFAULT_PENALTYSECONDS
+    );
     $mform->addElement('text', 'examguard_penaltyseconds',
         get_string('quiz_penaltyseconds', 'local_examguard'));
     $mform->addHelpButton('examguard_penaltyseconds', 'quiz_penaltyseconds', 'local_examguard');
-    $mform->setDefault('examguard_penaltyseconds', 120);
+    $mform->setDefault('examguard_penaltyseconds', $defaultpenalty);
     $mform->setType('examguard_penaltyseconds', PARAM_INT);
     $mform->addRule('examguard_penaltyseconds', null, 'numeric', null, 'client');
     $mform->hideIf('examguard_penaltyseconds', 'examguard_enabled', 'eq', 0);
 
     // ── maxpenaltyseconds ────────────────────────────────────────────────
-    $defaultmaxpenalty = \local_examguard\penalty_manager::setting_int('maxpenaltyseconds', 600);
+    $defaultmaxpenalty = \local_examguard\penalty_manager::setting_int(
+        'maxpenaltyseconds',
+        \local_examguard\penalty_manager::DEFAULT_MAXPENALTYSECONDS
+    );
     $mform->addElement('text', 'examguard_maxpenaltyseconds',
         get_string('quiz_maxpenaltyseconds', 'local_examguard'));
     $mform->addHelpButton('examguard_maxpenaltyseconds', 'quiz_maxpenaltyseconds', 'local_examguard');
@@ -181,10 +189,14 @@ function local_examguard_coursemodule_standard_elements($formwrapper, $mform) {
     $mform->hideIf('examguard_maxpenaltyseconds', 'examguard_enabled', 'eq', 0);
 
     // ── freezetimermax ───────────────────────────────────────────────────
+    $defaultfreeze = \local_examguard\penalty_manager::setting_int(
+        'freezetimermax',
+        \local_examguard\penalty_manager::DEFAULT_FREEZEMAX
+    );
     $mform->addElement('text', 'examguard_freezetimermax',
         get_string('quiz_freezetimermax', 'local_examguard'));
     $mform->addHelpButton('examguard_freezetimermax', 'quiz_freezetimermax', 'local_examguard');
-    $mform->setDefault('examguard_freezetimermax', 600);
+    $mform->setDefault('examguard_freezetimermax', $defaultfreeze);
     $mform->setType('examguard_freezetimermax', PARAM_INT);
     $mform->addRule('examguard_freezetimermax', null, 'numeric', null, 'client');
     $mform->hideIf('examguard_freezetimermax', 'examguard_enabled', 'eq', 0);
@@ -262,14 +274,29 @@ function local_examguard_coursemodule_edit_post_actions($data, $course) {
         return $data;
     }
 
+    $defaultpenalty = \local_examguard\penalty_manager::setting_int(
+        'penaltyseconds',
+        \local_examguard\penalty_manager::DEFAULT_PENALTYSECONDS
+    );
+    $defaultmaxpenalty = \local_examguard\penalty_manager::setting_int(
+        'maxpenaltyseconds',
+        \local_examguard\penalty_manager::DEFAULT_MAXPENALTYSECONDS
+    );
+    $defaultfreeze = \local_examguard\penalty_manager::setting_int(
+        'freezetimermax',
+        \local_examguard\penalty_manager::DEFAULT_FREEZEMAX
+    );
+    $defaultwatermark = \local_examguard\penalty_manager::setting_bool('watermarkenabled', true) ? 1 : 0;
+    $defaultlang = \local_examguard\lang_helper::resolve_lang(null);
+
     $now        = time();
     $enabled    = (int) ($data->examguard_enabled ?? 0);
-    $penalty    = max(1, (int) ($data->examguard_penaltyseconds ?? 120));
-    $maxpenalty = max($penalty, (int) ($data->examguard_maxpenaltyseconds ?? 600));
-    $freeze     = max(0, (int) ($data->examguard_freezetimermax ?? 600));
-    $watermark  = (int) ($data->examguard_watermark ?? 0);
-    $rawlang    = (string) ($data->examguard_lang ?? 'id');
-    $lang       = in_array($rawlang, ['id', 'en', 'auto'], true) ? $rawlang : 'id';
+    $penalty    = max(1, (int) ($data->examguard_penaltyseconds ?? $defaultpenalty));
+    $maxpenalty = max($penalty, (int) ($data->examguard_maxpenaltyseconds ?? $defaultmaxpenalty));
+    $freeze     = max(0, (int) ($data->examguard_freezetimermax ?? $defaultfreeze));
+    $watermark  = (int) ($data->examguard_watermark ?? $defaultwatermark);
+    $rawlang    = (string) ($data->examguard_lang ?? $defaultlang);
+    $lang       = in_array($rawlang, ['id', 'en', 'auto'], true) ? $rawlang : $defaultlang;
 
     $existing = $DB->get_record('local_examguard_quiz', ['quizid' => $quizid]);
     if ($existing) {

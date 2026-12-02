@@ -89,5 +89,40 @@ function xmldb_local_examguard_upgrade($oldversion) {
         upgrade_plugin_savepoint(true, 2026112600, 'local', 'examguard');
     }
 
+    if ($oldversion < 2026120200) {
+        // Add composite and lookup indexes on local_examguard_logs for hot queries.
+        $logstable = new xmldb_table('local_examguard_logs');
+
+        $idxquiztime = new xmldb_index('quizid_timecreated', XMLDB_INDEX_NOTUNIQUE, ['quizid', 'timecreated']);
+        if (!$dbman->index_exists($logstable, $idxquiztime)) {
+            $dbman->add_index($logstable, $idxquiztime);
+        }
+
+        $idxcoursetime = new xmldb_index('courseid_timecreated', XMLDB_INDEX_NOTUNIQUE, ['courseid', 'timecreated']);
+        if (!$dbman->index_exists($logstable, $idxcoursetime)) {
+            $dbman->add_index($logstable, $idxcoursetime);
+        }
+
+        // Add composite and maintenance indexes on local_examguard_penalty for active locks and cleanup.
+        $penaltytable = new xmldb_table('local_examguard_penalty');
+
+        $idxquizpenalty = new xmldb_index('quizid_penaltyuntil', XMLDB_INDEX_NOTUNIQUE, ['quizid', 'penaltyuntil']);
+        if (!$dbman->index_exists($penaltytable, $idxquizpenalty)) {
+            $dbman->add_index($penaltytable, $idxquizpenalty);
+        }
+
+        $idxcoursepenalty = new xmldb_index('courseid_penaltyuntil', XMLDB_INDEX_NOTUNIQUE, ['courseid', 'penaltyuntil']);
+        if (!$dbman->index_exists($penaltytable, $idxcoursepenalty)) {
+            $dbman->add_index($penaltytable, $idxcoursepenalty);
+        }
+
+        $idxtimemodified = new xmldb_index('timemodified', XMLDB_INDEX_NOTUNIQUE, ['timemodified']);
+        if (!$dbman->index_exists($penaltytable, $idxtimemodified)) {
+            $dbman->add_index($penaltytable, $idxtimemodified);
+        }
+
+        upgrade_plugin_savepoint(true, 2026120200, 'local', 'examguard');
+    }
+
     return true;
 }

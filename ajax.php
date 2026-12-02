@@ -23,6 +23,7 @@
  */
 
 define('AJAX_SCRIPT', true);
+define('READ_ONLY_SESSION', true);
 
 require_once(__DIR__ . '/../../config.php');
 

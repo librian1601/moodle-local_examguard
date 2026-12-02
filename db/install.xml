@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" ?>
-<XMLDB PATH="local/examguard/db" VERSION="2026112600"
+<XMLDB PATH="local/examguard/db" VERSION="2026120200"
     COMMENT="ExamGuard: violation log and per-attempt penalty state"
     xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
     xsi:noNamespaceSchemaLocation="../../../lib/xmldb/xmldb.xsd"
@@ -30,6 +30,8 @@
         <INDEX NAME="userid_cmid" UNIQUE="false" FIELDS="userid, cmid"/>
         <INDEX NAME="courseid" UNIQUE="false" FIELDS="courseid"/>
         <INDEX NAME="timecreated" UNIQUE="false" FIELDS="timecreated"/>
+        <INDEX NAME="quizid_timecreated" UNIQUE="false" FIELDS="quizid, timecreated"/>
+        <INDEX NAME="courseid_timecreated" UNIQUE="false" FIELDS="courseid, timecreated"/>
       </INDEXES>
     </TABLE>
 
@@ -56,6 +58,9 @@
         <INDEX NAME="attemptid_userid" UNIQUE="true" FIELDS="attemptid, userid"/>
         <INDEX NAME="penaltyuntil" UNIQUE="false" FIELDS="penaltyuntil"/>
         <INDEX NAME="userid" UNIQUE="false" FIELDS="userid"/>
+        <INDEX NAME="quizid_penaltyuntil" UNIQUE="false" FIELDS="quizid, penaltyuntil"/>
+        <INDEX NAME="courseid_penaltyuntil" UNIQUE="false" FIELDS="courseid, penaltyuntil"/>
+        <INDEX NAME="timemodified" UNIQUE="false" FIELDS="timemodified"/>
       </INDEXES>
     </TABLE>
 

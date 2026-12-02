@@ -117,12 +117,30 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && $action !== '') {
 
     if ($action === 'resetpenalty' && $attemptid > 0 && $userid > 0) {
         $targetstate = \local_examguard\penalty_manager::get_state($attemptid, $userid);
-        $targetcontext = $context;
-        if ($targetstate && !empty($targetstate->cmid)) {
-            $targetcontext = context_module::instance((int) $targetstate->cmid, IGNORE_MISSING) ?: $context;
-        } else if ($targetstate && !empty($targetstate->courseid)) {
-            $targetcontext = context_course::instance((int) $targetstate->courseid, IGNORE_MISSING) ?: $context;
+        if (!$targetstate) {
+            \core\notification::error(get_string('resetpenalty_failed', 'local_examguard'));
+            redirect($pageurl);
         }
+
+        // Enforce strict course/quiz scope isolation when invoked from a scoped view.
+        if (($courseid > 0 && (int) $targetstate->courseid !== $courseid)
+                || ($cmid > 0 && (int) $targetstate->quizid !== $quizid)) {
+            throw new \moodle_exception('errornopermission', 'local_examguard');
+        }
+
+        // Resolve target context strictly from the target record (cmid -> courseid -> system),
+        // never falling back to the caller's URL context.
+        $targetcontext = null;
+        if (!empty($targetstate->cmid)) {
+            $targetcontext = context_module::instance((int) $targetstate->cmid, IGNORE_MISSING) ?: null;
+        }
+        if (!$targetcontext && !empty($targetstate->courseid)) {
+            $targetcontext = context_course::instance((int) $targetstate->courseid, IGNORE_MISSING) ?: null;
+        }
+        if (!$targetcontext) {
+            $targetcontext = context_system::instance();
+        }
+
         if (!has_capability('local/examguard:manage', $targetcontext)
                 && !has_capability('moodle/site:config', context_system::instance())) {
             require_capability('local/examguard:manage', $targetcontext);
@@ -132,7 +150,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && $action !== '') {
         $studentname = $userrec ? fullname($userrec) : ('#' . $userid);
 
         if (\local_examguard\penalty_manager::reset_attempt_penalty($attemptid, $userid, (int) $USER->id)) {
-            \core\notification::success(get_string('resetpenalty_done', 'local_examguard', $studentname));
+            \core\notification::success(get_string('resetpenalty_done', 'local_examguard', s($studentname)));
         } else {
             \core\notification::error(get_string('resetpenalty_failed', 'local_examguard'));
         }
@@ -165,7 +183,12 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && $action !== '') {
             redirect($pageurl);
         }
 
-        $logcontext = context_course::instance((int) $log->courseid);
+        if (($courseid > 0 && (int) $log->courseid !== $courseid)
+                || ($cmid > 0 && (int) $log->quizid !== $quizid)) {
+            throw new \moodle_exception('errornopermission', 'local_examguard');
+        }
+
+        $logcontext = context_course::instance((int) $log->courseid, IGNORE_MISSING) ?: context_system::instance();
         if (!has_capability('local/examguard:manage', $logcontext)
                 && !has_capability('moodle/site:config', context_system::instance())) {
             require_capability('local/examguard:manage', $logcontext);
@@ -198,7 +221,7 @@ if ($table->is_downloading()) {
 // Fetch active locked students for the top proctor panel.
 $activelocks = \local_examguard\penalty_manager::get_active_locked_penalties($courseid, $quizid, $q);
 $totalactivelocks = ($q !== '')
-    ? count(\local_examguard\penalty_manager::get_active_locked_penalties($courseid, $quizid, ''))
+    ? \local_examguard\penalty_manager::count_active_locked_penalties($courseid, $quizid)
     : count($activelocks);
 
 // Filter dropdown options (only needed outside single-quiz cmid mode).
@@ -285,7 +308,8 @@ if ($canmanage && $totalactivelocks > 0) {
         'method'   => 'post',
         'action'   => new moodle_url('/local/examguard/index.php'),
         'class'    => 'd-inline mb-0',
-        'onsubmit' => 'return confirm(' . json_encode($bulkconfirm) . ');',
+        'onsubmit' => 'return confirm(' . json_encode($bulkconfirm,
+            JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) . ');',
     ]);
     $bulkform .= html_writer::empty_tag('input', ['type' => 'hidden', 'name' => 'sesskey', 'value' => sesskey()]);
     $bulkform .= html_writer::empty_tag('input', ['type' => 'hidden', 'name' => 'action', 'value' => 'resetallactive']);
@@ -426,7 +450,8 @@ if (empty($activelocks)) {
                 'method'   => 'post',
                 'action'   => new moodle_url('/local/examguard/index.php'),
                 'class'    => 'd-inline',
-                'onsubmit' => 'return confirm(' . json_encode($confirmmsg) . ');',
+                'onsubmit' => 'return confirm(' . json_encode($confirmmsg,
+                    JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) . ');',
             ]);
             $rowform .= html_writer::empty_tag('input', ['type' => 'hidden', 'name' => 'sesskey', 'value' => sesskey()]);
             $rowform .= html_writer::empty_tag('input', ['type' => 'hidden', 'name' => 'action', 'value' => 'resetpenalty']);

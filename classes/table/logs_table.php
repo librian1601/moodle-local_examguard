@@ -167,7 +167,7 @@ class logs_table extends \table_sql {
             return fullname($row);
         }
         $url = new \moodle_url('/user/profile.php', ['id' => $row->userid]);
-        return \html_writer::link($url, fullname($row));
+        return \html_writer::link($url, s(fullname($row)));
     }
 
     /**
@@ -335,7 +335,8 @@ class logs_table extends \table_sql {
             'method' => 'post',
             'action' => new \moodle_url('/local/examguard/index.php'),
             'class' => 'd-inline',
-            'onsubmit' => 'return confirm(' . json_encode($confirmmsg) . ');',
+            'onsubmit' => 'return confirm(' . json_encode($confirmmsg,
+                JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) . ');',
         ]);
         $form .= \html_writer::empty_tag('input', [
             'type' => 'hidden', 'name' => 'sesskey', 'value' => sesskey(),

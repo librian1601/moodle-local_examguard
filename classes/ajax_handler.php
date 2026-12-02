@@ -69,18 +69,61 @@ class ajax_handler {
             $mustbeinprogress = ($action !== 'heartbeat' && $action !== 'status');
             list($attempt, $quiz, $cm) = self::load_attempt($attemptid, $cmid, $mustbeinprogress);
 
+            // Release the PHP session write lock immediately after authentication and
+            // capability checks so concurrent quiz navigation (processattempt.php) and
+            // autosave requests are never blocked under high concurrency.
+            \core\session\manager::write_close();
+
+            $globalenabled = penalty_manager::setting_bool('enabled', true);
             $quizcfg = penalty_manager::get_quiz_config((int) $quiz->id);
             $quizlang = lang_helper::resolve_lang($quizcfg->lang ?? null);
+            $isactive = $globalenabled && ($quizcfg !== null);
 
             $now = time();
             $state = penalty_manager::get_state($attemptid, (int) $USER->id);
 
+            if (!in_array($action, ['violation', 'pageload', 'devtools', 'heartbeat', 'status'], true)) {
+                self::respond(400, self::error('errorunknown', lang_helper::get_string('errorunknown', $quizlang)));
+            }
+
+            if (!$isactive) {
+                $finished = ((string) $attempt->state !== 'inprogress');
+                $timeleft = null;
+                if (($action === 'heartbeat' || $action === 'status') && !$finished) {
+                    $timeleft = penalty_manager::get_time_left((int) $cm->id, $attempt, $quiz);
+                }
+                $neutralstate = (object) [
+                    'violationcount' => $state ? (int) $state->violationcount : 0,
+                    'penaltyuntil'   => 0,
+                    'frozenseconds'  => $state ? (int) $state->frozenseconds : 0,
+                ];
+                self::respond(200, self::payload(
+                    $action,
+                    $neutralstate,
+                    $now,
+                    ($action === 'violation'),
+                    $timeleft,
+                    $quiz,
+                    $finished,
+                    false
+                ));
+            }
+
             switch ($action) {
                 case 'violation':
-                    $eventtype = optional_param('eventtype', penalty_manager::EVENT_TABSWITCH, PARAM_ALPHANUMEXT);
+                    $rawevent = strtolower(optional_param('eventtype', penalty_manager::EVENT_TABSWITCH, PARAM_ALPHANUMEXT));
+                    $clientallowed = [
+                        penalty_manager::EVENT_TABSWITCH,
+                        penalty_manager::EVENT_WINDOWBLUR,
+                        penalty_manager::EVENT_OVERLAYREMOVED,
+                    ];
+                    $eventtype = in_array($rawevent, $clientallowed, true)
+                        ? $rawevent
+                        : penalty_manager::EVENT_TABSWITCH;
+
                     $meta = [];
                     $rawmeta = optional_param('meta', '', PARAM_RAW);
-                    if ($rawmeta !== '') {
+                    if ($rawmeta !== '' && strlen($rawmeta) <= 4096) {
                         $decoded = json_decode($rawmeta, true);
                         if (is_array($decoded)) {
                             $meta = $decoded;
@@ -117,14 +160,21 @@ class ajax_handler {
                     break;
 
                 case 'heartbeat':
+                    $finished = ((string) $attempt->state !== 'inprogress');
+                    $remaining = $finished ? 0 : penalty_manager::get_remaining($state, $now);
+                    // Only compute remaining quiz time once the penalty has ended (for timer resume)
+                    // to avoid instantiating quiz_settings on every 6-second heartbeat while locked.
+                    $timeleft = (!$finished && $remaining === 0)
+                        ? penalty_manager::get_time_left((int) $cm->id, $attempt, $quiz)
+                        : null;
+                    self::respond(200, self::payload('heartbeat', $state, $now, false, $timeleft, $quiz, $finished));
+                    break;
+
                 case 'status':
                     $finished = ((string) $attempt->state !== 'inprogress');
                     $timeleft = $finished ? null : penalty_manager::get_time_left((int) $cm->id, $attempt, $quiz);
-                    self::respond(200, self::payload($action, $state, $now, false, $timeleft, $quiz, $finished));
+                    self::respond(200, self::payload('status', $state, $now, false, $timeleft, $quiz, $finished));
                     break;
-
-                default:
-                    self::respond(400, self::error('errorunknown', lang_helper::get_string('errorunknown', $quizlang)));
             }
         } catch (\require_login_exception $e) {
             self::respond(403, self::error('requireslogin', lang_helper::get_string('errornopermission', $quizlang ?? $defaultlang)));
@@ -140,6 +190,9 @@ class ajax_handler {
             } else if ($e->errorcode === 'nopermission') {
                 $message = lang_helper::get_string('errornopermission', $qlang);
                 $code = 403;
+            } else if ($e->errorcode === 'errorunknown') {
+                $message = lang_helper::get_string('errorunknown', $qlang);
+                $code = 503;
             }
             self::respond($code, self::error($e->errorcode ?: 'errorunknown', $message));
         } catch (\Throwable $e) {
@@ -177,7 +230,8 @@ class ajax_handler {
         $course = $DB->get_record('course', ['id' => $quiz->course], '*', MUST_EXIST);
 
         // Enrolment and session are validated by core, this throws on failure.
-        require_login($course, false, $cm);
+        // Disable wantsurl mutation and redirect because this is a read-only AJAX script.
+        require_login($course, false, $cm, false, true);
 
         $context = \context_module::instance($cm->id);
         if (!empty($attempt->preview)) {

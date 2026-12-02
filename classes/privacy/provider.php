@@ -53,6 +53,7 @@ class provider implements \core_privacy\local\metadata\provider, core_userlist_p
             'userid' => 'privacy:metadata:local_examguard_logs:userid',
             'eventtype' => 'privacy:metadata:local_examguard_logs:eventtype',
             'violationcount' => 'privacy:metadata:local_examguard_logs:violationcount',
+            'penaltyuntil' => 'privacy:metadata:local_examguard_logs:penaltyuntil',
             'ipaddress' => 'privacy:metadata:local_examguard_logs:ipaddress',
             'useragent' => 'privacy:metadata:local_examguard_logs:useragent',
             'extra' => 'privacy:metadata:local_examguard_logs:extra',
@@ -60,9 +61,12 @@ class provider implements \core_privacy\local\metadata\provider, core_userlist_p
         ], 'privacy:metadata:local_examguard_logs');
 
         $collection->add_database_table('local_examguard_penalty', [
+            'userid' => 'privacy:metadata:local_examguard_penalty:userid',
             'violationcount' => 'privacy:metadata:local_examguard_penalty:violationcount',
             'penaltyuntil' => 'privacy:metadata:local_examguard_penalty:penaltyuntil',
             'frozenseconds' => 'privacy:metadata:local_examguard_penalty:frozenseconds',
+            'firstpenalty' => 'privacy:metadata:local_examguard_penalty:firstpenalty',
+            'lastpenalty' => 'privacy:metadata:local_examguard_penalty:lastpenalty',
         ], 'privacy:metadata:local_examguard_penalty');
 
         return $collection;
@@ -164,6 +168,8 @@ class provider implements \core_privacy\local\metadata\provider, core_userlist_p
                         'violationcount' => (int) $state->violationcount,
                         'penaltyuntil' => $state->penaltyuntil ? transform::datetime($state->penaltyuntil) : '',
                         'frozenseconds' => (int) $state->frozenseconds,
+                        'firstpenalty' => $state->firstpenalty ? transform::datetime($state->firstpenalty) : '',
+                        'lastpenalty' => $state->lastpenalty ? transform::datetime($state->lastpenalty) : '',
                     ];
                 }
                 writer::with_context($context)->export_data(
@@ -186,14 +192,24 @@ class provider implements \core_privacy\local\metadata\provider, core_userlist_p
             return;
         }
 
-        $attemptids = $DB->get_fieldset_select('local_examguard_penalty', 'attemptid',
-            'courseid = ?', [$context->instanceid]);
+        $attemptids = array_unique(array_merge(
+            $DB->get_fieldset_select('local_examguard_penalty', 'attemptid', 'courseid = ?', [$context->instanceid]),
+            $DB->get_fieldset_select('local_examguard_logs', 'attemptid', 'courseid = ?', [$context->instanceid])
+        ));
 
         $DB->delete_records('local_examguard_logs', ['courseid' => $context->instanceid]);
         $DB->delete_records('local_examguard_penalty', ['courseid' => $context->instanceid]);
 
-        foreach (array_unique($attemptids) as $attemptid) {
-            $DB->delete_records('user_preferences', ['name' => 'local_examguard_penalty_' . $attemptid]);
+        // Batch-remove any legacy penalty preferences for attempts in this course context.
+        $prefnames = [];
+        foreach ($attemptids as $attemptid) {
+            if ((int) $attemptid > 0) {
+                $prefnames[] = 'local_examguard_penalty_' . (int) $attemptid;
+            }
+        }
+        foreach (array_chunk($prefnames, 500) as $chunk) {
+            list($insql, $inparams) = $DB->get_in_or_equal($chunk, SQL_PARAMS_NAMED);
+            $DB->delete_records_select('user_preferences', "name $insql", $inparams);
         }
     }
 
@@ -206,14 +222,19 @@ class provider implements \core_privacy\local\metadata\provider, core_userlist_p
         global $DB;
 
         $userid = (int) $contextlist->get_user()->id;
+        $prefnames = [];
 
         foreach ($contextlist->get_contexts() as $context) {
             if (!$context instanceof \context_course) {
                 continue;
             }
 
-            $attemptids = $DB->get_fieldset_select('local_examguard_penalty', 'attemptid',
-                'courseid = ? AND userid = ?', [$context->instanceid, $userid]);
+            $attemptids = array_unique(array_merge(
+                $DB->get_fieldset_select('local_examguard_penalty', 'attemptid',
+                    'courseid = ? AND userid = ?', [$context->instanceid, $userid]),
+                $DB->get_fieldset_select('local_examguard_logs', 'attemptid',
+                    'courseid = ? AND userid = ?', [$context->instanceid, $userid])
+            ));
 
             $DB->delete_records('local_examguard_logs', [
                 'courseid' => $context->instanceid,
@@ -224,18 +245,19 @@ class provider implements \core_privacy\local\metadata\provider, core_userlist_p
                 'userid' => $userid,
             ]);
 
-            foreach (array_unique($attemptids) as $attemptid) {
-                $DB->delete_records('user_preferences', [
-                    'name' => 'local_examguard_penalty_' . $attemptid,
-                    'userid' => $userid,
-                ]);
+            foreach ($attemptids as $attemptid) {
+                if ((int) $attemptid > 0) {
+                    $prefnames['local_examguard_penalty_' . (int) $attemptid] = true;
+                }
             }
         }
 
-        // Remove any leftover penalty preference of this user.
-        $DB->delete_records_select('user_preferences',
-            "userid = :userid AND " . $DB->sql_like('name', ':prefix'),
-            ['userid' => $userid, 'prefix' => 'local_examguard_penalty_%']);
+        // Remove legacy penalty preferences strictly for the attempts belonging to the approved contexts.
+        foreach (array_chunk(array_keys($prefnames), 500) as $chunk) {
+            list($insql, $inparams) = $DB->get_in_or_equal($chunk, SQL_PARAMS_NAMED);
+            $inparams['userid'] = $userid;
+            $DB->delete_records_select('user_preferences', "userid = :userid AND name $insql", $inparams);
+        }
     }
 
     /**
@@ -259,19 +281,32 @@ class provider implements \core_privacy\local\metadata\provider, core_userlist_p
         list($insql, $inparams) = $DB->get_in_or_equal($userids, SQL_PARAMS_NAMED);
         $params = $inparams + ['courseid' => $context->instanceid];
 
-        $attemptids = $DB->get_fieldset_select('local_examguard_penalty', 'attemptid',
-            "courseid = :courseid AND userid $insql", $params);
+        $attemptids = array_unique(array_merge(
+            $DB->get_fieldset_select('local_examguard_penalty', 'attemptid',
+                "courseid = :courseid AND userid $insql", $params),
+            $DB->get_fieldset_select('local_examguard_logs', 'attemptid',
+                "courseid = :courseid AND userid $insql", $params)
+        ));
 
         $DB->delete_records_select('local_examguard_logs',
             "courseid = :courseid AND userid $insql", $params);
         $DB->delete_records_select('local_examguard_penalty',
             "courseid = :courseid AND userid $insql", $params);
 
-        foreach (array_unique($attemptids) as $attemptid) {
-            list($prefinsql, $prefparams) = $DB->get_in_or_equal($userids, SQL_PARAMS_NAMED);
-            $prefparams['prefname'] = 'local_examguard_penalty_' . $attemptid;
-            $DB->delete_records_select('user_preferences',
-                "name = :prefname AND userid $prefinsql", $prefparams);
+        $prefnames = [];
+        foreach ($attemptids as $attemptid) {
+            if ((int) $attemptid > 0) {
+                $prefnames[] = 'local_examguard_penalty_' . (int) $attemptid;
+            }
+        }
+        foreach (array_chunk($prefnames, 500) as $namechunk) {
+            list($nameinsql, $nameparams) = $DB->get_in_or_equal($namechunk, SQL_PARAMS_NAMED, 'pref');
+            list($userinsql, $userparams) = $DB->get_in_or_equal($userids, SQL_PARAMS_NAMED, 'uid');
+            $DB->delete_records_select(
+                'user_preferences',
+                "name $nameinsql AND userid $userinsql",
+                $nameparams + $userparams
+            );
         }
     }
 }

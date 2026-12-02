@@ -282,6 +282,27 @@ class penalty_manager {
     }
 
     /**
+     * Acquire a cluster-safe distributed lock for a specific attempt/user pair.
+     *
+     * Prevents multi-node race conditions on penalty state updates, quiz timer
+     * freezing, and concurrent proctor resets.
+     *
+     * @param int $attemptid quiz attempt id.
+     * @param int $userid student user id.
+     * @param int $timeout lock wait timeout in seconds.
+     * @return \core\lock\lock acquired lock instance.
+     * @throws \moodle_exception if the lock cannot be acquired in time.
+     */
+    protected static function acquire_attempt_lock(int $attemptid, int $userid, int $timeout = 5): \core\lock\lock {
+        $lockfactory = \core\lock\lock_config::get_lock_factory('local_examguard');
+        $lock = $lockfactory->get_lock('attempt_' . $attemptid . '_' . $userid, $timeout);
+        if (!$lock) {
+            throw new \moodle_exception('errorunknown', 'local_examguard');
+        }
+        return $lock;
+    }
+
+    /**
      * Record a violation, extend the penalty and freeze quiz time when configured.
      *
      * @param \stdClass $attempt quiz_attempts row.
@@ -298,13 +319,13 @@ class penalty_manager {
             if ($retry) {
                 throw $e;
             }
-            // Another request created the state row for this attempt at the same time, retry once.
+            // Retry once after clean rollback if an unexpected write conflict occurs.
             return self::record_violation($attempt, $eventtype, $extra, true);
         }
     }
 
     /**
-     * Perform the actual violation write inside a single transaction.
+     * Perform the actual violation write inside a distributed lock and single transaction.
      *
      * @param \stdClass $attempt quiz_attempts row.
      * @param string $eventtype event type.
@@ -324,10 +345,9 @@ class penalty_manager {
             throw new \moodle_exception('errorinvalidattempt', 'local_examguard');
         }
 
-        // Resolve per-quiz config; abort silently if ExamGuard is inactive for this quiz.
-        $quizcfg = self::get_quiz_config((int) $quiz->id);
+        // Enforce global master switch and per-quiz config; abort silently if inactive.
+        $quizcfg = self::setting_bool('enabled', true) ? self::get_quiz_config((int) $quiz->id) : null;
         if ($quizcfg === null) {
-            // Return a neutral result without recording anything.
             $nullstate = (object) [
                 'violationcount' => 0,
                 'penaltyuntil'   => 0,
@@ -347,90 +367,105 @@ class penalty_manager {
         $cm = get_coursemodule_from_instance('quiz', $quiz->id, $quiz->course, false, IGNORE_MISSING);
         $cmid = $cm ? (int) $cm->id : 0;
 
-        $state = self::get_state($attemptid, $userid);
+        $lock = self::acquire_attempt_lock($attemptid, $userid, 5);
+        try {
+            $transaction = $DB->start_delegated_transaction();
+            try {
+                $now = time();
+                $state = self::get_state($attemptid, $userid);
 
-        // LOCK-PAUSE RULE: While a penalty is actively locking the screen, ignore normal
-        // focus/tab violations so idle tabs or background tabs cannot snowball the lock.
-        // Only DevTools overlay tampering ('overlayremoved') is allowed to extend while locked.
-        if ($state && (int) $state->penaltyuntil > $now) {
-            if ($eventtype !== self::EVENT_OVERLAYREMOVED) {
-                return self::build_result($state, $now, true, true);
+                // LOCK-PAUSE RULE: While a penalty is actively locking the screen, ignore normal
+                // focus/tab violations so idle tabs or background tabs cannot snowball the lock.
+                // Only DevTools overlay tampering ('overlayremoved') is allowed to extend while locked.
+                if ($state && (int) $state->penaltyuntil > $now) {
+                    if ($eventtype !== self::EVENT_OVERLAYREMOVED) {
+                        $transaction->allow_commit();
+                        return self::build_result($state, $now, true, true);
+                    }
+                    if (($now - (int) $state->lastpenalty) <= $dedupewindow) {
+                        $transaction->allow_commit();
+                        return self::build_result($state, $now, true, false);
+                    }
+                }
+
+                $attemptstate = $DB->get_field('quiz_attempts', 'state', ['id' => $attemptid]);
+                if ($attemptstate === false) {
+                    throw new \moodle_exception('errorinvalidattempt', 'local_examguard');
+                }
+                if ((string) $attemptstate !== 'inprogress') {
+                    throw new \moodle_exception('errorattemptfinished', 'local_examguard');
+                }
+
+                $violationcount = ($state ? (int) $state->violationcount : 0) + 1;
+                $olduntil = $state ? (int) $state->penaltyuntil : 0;
+                $baseuntil = max($now, $olduntil);
+                $rawnewuntil = $baseuntil + $penaltyseconds;
+
+                // HARD CAP MAX PENALTY SCREEN: Penalty deadline may never exceed now + maxpenaltyseconds.
+                $maxuntil = $now + $maxpenalty;
+                $penaltyuntil = min($rawnewuntil, $maxuntil);
+                $actualadded = max(0, $penaltyuntil - $baseuntil);
+
+                $frozenseconds = $state ? (int) $state->frozenseconds : 0;
+
+                $granted = 0;
+                // Use per-quiz freezetimermax (0 = unlimited) synced with actualAdded penalty time.
+                $maxfrozen = (int) $quizcfg->freezetimermax;
+                if ($actualadded > 0 && !empty($quiz->timelimit) && self::setting_bool('freezetimer', true)) {
+                    $room = ($maxfrozen > 0) ? max(0, $maxfrozen - $frozenseconds) : $actualadded;
+                    $granted = (int) min($actualadded, $room);
+                    $frozenseconds += $granted;
+                }
+
+                $cleanextra = self::clean_extra($extra);
+                $cleanextra['actual_added'] = $actualadded;
+                $cleanextra['capped'] = ($rawnewuntil > $maxuntil) ? 1 : 0;
+                $cleanextra['frozen_granted'] = $granted;
+                $cleanextra['frozen_total'] = $frozenseconds;
+
+                if ($granted > 0) {
+                    // The quiz timer is computed as timestart + timelimit, so shifting timestart freezes it.
+                    $DB->execute("UPDATE {quiz_attempts}
+                                     SET timestart = timestart + :grant
+                                   WHERE id = :attemptid AND state = :attemptstate",
+                        ['grant' => $granted, 'attemptid' => $attemptid, 'attemptstate' => 'inprogress']);
+                }
+
+                self::insert_log($attempt, $quiz, $cmid, $eventtype, $violationcount, $penaltyuntil, $cleanextra, $now);
+
+                if ($state) {
+                    $state->violationcount = $violationcount;
+                    $state->penaltyuntil = $penaltyuntil;
+                    $state->frozenseconds = $frozenseconds;
+                    $state->lastpenalty = $now;
+                    $state->timemodified = $now;
+                    $DB->update_record('local_examguard_penalty', $state);
+                } else {
+                    $state = (object) [
+                        'userid' => $userid,
+                        'courseid' => (int) $quiz->course,
+                        'cmid' => $cmid,
+                        'quizid' => (int) $quiz->id,
+                        'attemptid' => $attemptid,
+                        'violationcount' => $violationcount,
+                        'penaltyuntil' => $penaltyuntil,
+                        'frozenseconds' => $frozenseconds,
+                        'firstpenalty' => $now,
+                        'lastpenalty' => $now,
+                        'timecreated' => $now,
+                        'timemodified' => $now,
+                    ];
+                    $state->id = $DB->insert_record('local_examguard_penalty', $state);
+                }
+
+                $transaction->allow_commit();
+                return self::build_result($state, $now, false);
+            } catch (\Throwable $e) {
+                $transaction->rollback($e);
             }
-            if (($now - (int) $state->lastpenalty) <= $dedupewindow) {
-                return self::build_result($state, $now, true, false);
-            }
+        } finally {
+            $lock->release();
         }
-
-        $violationcount = ($state ? (int) $state->violationcount : 0) + 1;
-        $olduntil = $state ? (int) $state->penaltyuntil : 0;
-        $baseuntil = max($now, $olduntil);
-        $rawnewuntil = $baseuntil + $penaltyseconds;
-
-        // HARD CAP MAX PENALTY SCREEN: Penalty deadline may never exceed now + maxpenaltyseconds.
-        $maxuntil = $now + $maxpenalty;
-        $penaltyuntil = min($rawnewuntil, $maxuntil);
-        $actualadded = max(0, $penaltyuntil - $baseuntil);
-
-        $frozenseconds = $state ? (int) $state->frozenseconds : 0;
-
-        $granted = 0;
-        // Use per-quiz freezetimermax (0 = unlimited) synced with actualAdded penalty time.
-        $maxfrozen = (int) $quizcfg->freezetimermax;
-        if ($actualadded > 0 && !empty($quiz->timelimit) && self::setting_bool('freezetimer', true)
-                && (string) $attempt->state === 'inprogress') {
-            $room = ($maxfrozen > 0) ? max(0, $maxfrozen - $frozenseconds) : $actualadded;
-            $granted = (int) min($actualadded, $room);
-            $frozenseconds += $granted;
-        }
-
-        $extra = self::clean_extra($extra);
-        $extra['actual_added'] = $actualadded;
-        $extra['capped'] = ($rawnewuntil > $maxuntil) ? 1 : 0;
-        $extra['frozen_granted'] = $granted;
-        $extra['frozen_total'] = $frozenseconds;
-
-        $transaction = $DB->start_delegated_transaction();
-
-        if ($granted > 0) {
-            // The quiz timer is computed as timestart + timelimit, so shifting timestart freezes it.
-            $DB->execute("UPDATE {quiz_attempts}
-                             SET timestart = timestart + :grant
-                           WHERE id = :attemptid AND state = :attemptstate",
-                ['grant' => $granted, 'attemptid' => $attemptid, 'attemptstate' => 'inprogress']);
-        }
-
-        self::insert_log($attempt, $quiz, $cmid, $eventtype, $violationcount, $penaltyuntil, $extra, $now);
-
-        if ($state) {
-            $state->violationcount = $violationcount;
-            $state->penaltyuntil = $penaltyuntil;
-            $state->frozenseconds = $frozenseconds;
-            $state->lastpenalty = $now;
-            $state->timemodified = $now;
-            $DB->update_record('local_examguard_penalty', $state);
-        } else {
-            $state = (object) [
-                'userid' => $userid,
-                'courseid' => (int) $quiz->course,
-                'cmid' => $cmid,
-                'quizid' => (int) $quiz->id,
-                'attemptid' => $attemptid,
-                'violationcount' => $violationcount,
-                'penaltyuntil' => $penaltyuntil,
-                'frozenseconds' => $frozenseconds,
-                'firstpenalty' => $now,
-                'lastpenalty' => $now,
-                'timecreated' => $now,
-                'timemodified' => $now,
-            ];
-            $state->id = $DB->insert_record('local_examguard_penalty', $state);
-        }
-
-        $DB->commit_delegated_transaction($transaction);
-
-        self::write_preference($attemptid, $userid, $state);
-
-        return self::build_result($state, $now, false);
     }
 
     /**
@@ -495,7 +530,8 @@ class penalty_manager {
             if ($value !== null && !is_scalar($value)) {
                 continue;
             }
-            $clean[$key] = is_string($value) ? \core_text::substr($value, 0, 255) : $value;
+            $maxlen = ($key === 'client') ? 1024 : 255;
+            $clean[$key] = is_string($value) ? \core_text::substr($value, 0, $maxlen) : $value;
         }
         return $clean;
     }
@@ -535,13 +571,17 @@ class penalty_manager {
     public static function log_passive_event(\stdClass $attempt, string $eventtype, array $extra = []): bool {
         global $DB;
 
+        if (!self::setting_bool('enabled', true)) {
+            return false;
+        }
+
         $eventtype = self::normalise_event_type($eventtype);
         if (!in_array($eventtype, [self::EVENT_PAGELOAD, self::EVENT_DEVTOOLS], true)) {
             return false;
         }
 
         $quiz = $DB->get_record('quiz', ['id' => $attempt->quiz]);
-        if (!$quiz) {
+        if (!$quiz || self::get_quiz_config((int) $quiz->id) === null) {
             return false;
         }
 
@@ -631,10 +671,37 @@ class penalty_manager {
     }
 
     /**
+     * Count all currently locked attempts matching the optional courseid/quizid filter.
+     *
+     * Uses a lightweight indexed COUNT query without joining user/quiz/course tables.
+     *
+     * @param int $courseid optional course filter (0 = all).
+     * @param int $quizid optional quiz filter (0 = all).
+     * @return int number of currently active locks.
+     */
+    public static function count_active_locked_penalties(int $courseid = 0, int $quizid = 0): int {
+        global $DB;
+
+        $where = 'penaltyuntil > :now';
+        $params = ['now' => time()];
+
+        if ($courseid > 0) {
+            $where .= ' AND courseid = :courseid';
+            $params['courseid'] = $courseid;
+        }
+        if ($quizid > 0) {
+            $where .= ' AND quizid = :quizid';
+            $params['quizid'] = $quizid;
+        }
+
+        return (int) $DB->count_records_select('local_examguard_penalty', $where, $params);
+    }
+
+    /**
      * Reset an active penalty for an attempt while preserving violationcount, frozenseconds and historical logs.
      *
-     * Sets penaltyuntil = 0, removes the user_preferences mirror, and appends one
-     * 'manualreset' audit log row with the preserved historical violationcount.
+     * Sets penaltyuntil = 0 inside a per-attempt distributed lock and transaction,
+     * and appends one 'manualreset' audit log row with the preserved historical violationcount.
      *
      * @param int $attemptid quiz attempt id.
      * @param int $userid student user id.
@@ -648,50 +715,49 @@ class penalty_manager {
             return false;
         }
 
-        $now = time();
-        $state = self::get_state($attemptid, $userid);
-        if (!$state || (int) $state->penaltyuntil <= $now) {
-            return false;
-        }
-
-        $transaction = $DB->start_delegated_transaction();
-
-        // Preserve violationcount and frozenseconds untouched for audit history.
-        $state->penaltyuntil = 0;
-        $state->timemodified = $now;
-        $DB->update_record('local_examguard_penalty', $state);
-
-        $resetlog = (object) [
-            'userid' => (int) $state->userid,
-            'courseid' => (int) $state->courseid,
-            'cmid' => (int) $state->cmid,
-            'quizid' => (int) $state->quizid,
-            'attemptid' => (int) $state->attemptid,
-            'eventtype' => self::EVENT_MANUALRESET,
-            'violationcount' => (int) $state->violationcount,
-            'penaltyuntil' => 0,
-            'ipaddress' => getremoteaddr(),
-            'useragent' => '',
-            'extra' => json_encode([
-                'actorid' => $actorid,
-                'action' => 'manualreset',
-            ], JSON_UNESCAPED_SLASHES),
-            'timecreated' => $now,
-        ];
-        $DB->insert_record('local_examguard_logs', $resetlog);
-
-        $DB->commit_delegated_transaction($transaction);
-
-        // Remove the user_preferences mirror for this attempt.
-        $prefname = 'local_examguard_penalty_' . $attemptid;
+        $lock = self::acquire_attempt_lock($attemptid, $userid, 5);
         try {
-            unset_user_preference($prefname, $userid);
-        } catch (\Throwable $e) {
-            debugging('local_examguard: could not unset penalty preference: ' . $e->getMessage(), DEBUG_DEVELOPER);
-        }
-        $DB->delete_records('user_preferences', ['userid' => $userid, 'name' => $prefname]);
+            $transaction = $DB->start_delegated_transaction();
+            try {
+                $now = time();
+                $state = self::get_state($attemptid, $userid);
+                if (!$state || (int) $state->penaltyuntil <= $now) {
+                    $transaction->allow_commit();
+                    return false;
+                }
 
-        return true;
+                // Preserve violationcount and frozenseconds untouched for audit history.
+                $state->penaltyuntil = 0;
+                $state->timemodified = $now;
+                $DB->update_record('local_examguard_penalty', $state);
+
+                $resetlog = (object) [
+                    'userid' => (int) $state->userid,
+                    'courseid' => (int) $state->courseid,
+                    'cmid' => (int) $state->cmid,
+                    'quizid' => (int) $state->quizid,
+                    'attemptid' => (int) $state->attemptid,
+                    'eventtype' => self::EVENT_MANUALRESET,
+                    'violationcount' => (int) $state->violationcount,
+                    'penaltyuntil' => 0,
+                    'ipaddress' => getremoteaddr(),
+                    'useragent' => '',
+                    'extra' => json_encode([
+                        'actorid' => $actorid,
+                        'action' => 'manualreset',
+                    ], JSON_UNESCAPED_SLASHES),
+                    'timecreated' => $now,
+                ];
+                $DB->insert_record('local_examguard_logs', $resetlog);
+
+                $transaction->allow_commit();
+                return true;
+            } catch (\Throwable $e) {
+                $transaction->rollback($e);
+            }
+        } finally {
+            $lock->release();
+        }
     }
 
     /**
@@ -749,7 +815,7 @@ class penalty_manager {
     }
 
     /**
-     * Delete old logs, stale penalty state and stale penalty user preferences.
+     * Delete old logs, stale penalty state and any legacy penalty user preferences.
      *
      * @param int $retentiondays number of days to keep.
      * @return array counters with keys logs, states and preferences.
@@ -760,49 +826,40 @@ class penalty_manager {
         $days = max(1, $retentiondays);
         $cutoff = time() - ($days * DAYSECS);
 
-        $logs = $DB->count_records_select('local_examguard_logs', 'timecreated < ?', [$cutoff]);
-        $DB->delete_records_select('local_examguard_logs', 'timecreated < ?', [$cutoff]);
+        $logs = (int) $DB->count_records_select('local_examguard_logs', 'timecreated < ?', [$cutoff]);
+        if ($logs > 0) {
+            $DB->delete_records_select('local_examguard_logs', 'timecreated < ?', [$cutoff]);
+        }
 
-        // Collect the attempt ids first so their user preferences can be removed too.
-        $staleattempts = $DB->get_fieldset_select('local_examguard_penalty', 'attemptid',
-            'penaltyuntil < ? AND timemodified < ?', [$cutoff, $cutoff]);
+        // Single scan to collect stale penalty rows (both count and attemptids for legacy preference cleanup).
+        $stalerows = $DB->get_records_select(
+            'local_examguard_penalty',
+            'penaltyuntil < ? AND timemodified < ?',
+            [$cutoff, $cutoff],
+            '',
+            'id, attemptid'
+        );
+        $states = count($stalerows);
+        if ($states > 0) {
+            $staleids = array_keys($stalerows);
+            foreach (array_chunk($staleids, 500) as $idchunk) {
+                list($insql, $inparams) = $DB->get_in_or_equal($idchunk, SQL_PARAMS_NAMED);
+                $DB->delete_records_select('local_examguard_penalty', "id $insql", $inparams);
+            }
+        }
 
-        $states = $DB->count_records_select('local_examguard_penalty',
-            'penaltyuntil < ? AND timemodified < ?', [$cutoff, $cutoff]);
-        $DB->delete_records_select('local_examguard_penalty',
-            'penaltyuntil < ? AND timemodified < ?', [$cutoff, $cutoff]);
-
+        // Batch-remove any legacy local_examguard_penalty_<attemptid> user preferences in chunks of 500.
         $prefs = 0;
-        foreach (array_unique($staleattempts) as $attemptid) {
-            $name = 'local_examguard_penalty_' . $attemptid;
-            $prefs += $DB->count_records('user_preferences', ['name' => $name]);
-            $DB->delete_records('user_preferences', ['name' => $name]);
+        $prefnames = [];
+        foreach ($stalerows as $row) {
+            $prefnames['local_examguard_penalty_' . (int) $row->attemptid] = true;
+        }
+        foreach (array_chunk(array_keys($prefnames), 500) as $namechunk) {
+            list($insql, $inparams) = $DB->get_in_or_equal($namechunk, SQL_PARAMS_NAMED);
+            $prefs += (int) $DB->count_records_select('user_preferences', "name $insql", $inparams);
+            $DB->delete_records_select('user_preferences', "name $insql", $inparams);
         }
 
         return ['logs' => $logs, 'states' => $states, 'preferences' => $prefs];
-    }
-
-    /**
-     * Mirror the authoritative server state into a user preference.
-     *
-     * This is only a convenience mirror: the database row always wins.
-     *
-     * @param int $attemptid quiz attempt id.
-     * @param int $userid user id.
-     * @param \stdClass $state penalty state row.
-     */
-    protected static function write_preference(int $attemptid, int $userid, \stdClass $state): void {
-        $value = json_encode([
-            'until' => (int) $state->penaltyuntil,
-            'count' => (int) $state->violationcount,
-            'frozen' => (int) $state->frozenseconds,
-            'synced' => time(),
-        ], JSON_UNESCAPED_SLASHES);
-
-        try {
-            set_user_preference('local_examguard_penalty_' . $attemptid, $value, $userid);
-        } catch (\Throwable $e) {
-            debugging('local_examguard: could not store penalty preference: ' . $e->getMessage(), DEBUG_DEVELOPER);
-        }
     }
 }

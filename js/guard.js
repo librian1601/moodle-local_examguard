@@ -59,6 +59,7 @@
     var NAV_MARKER_KEY = 'examguard_navigating_ts';
     var FORM_NAV_GRACE_MS = 8000;
     var NAV_GRACE_MS = FORM_NAV_GRACE_MS;
+    var TOUCH_TAP_PENDING_MS = 600;
     var BOOT_GRACE_MS = 2000;
     var MOBILE_BLUR_DELAY_MS = 2000;
     var QUESTION_BLOCKED_NOTICE = '[Akses Soal Ditutup Sementara oleh Sistem Keamanan Ujian - Kembalikan Fokus ke Layar Ujian]';
@@ -124,6 +125,12 @@
         isNavigating: false,
         isUnloading: false,
         navigatingResetTimer: null,
+        touchTapPendingUntil: 0,
+        touchTapTarget: null,
+        touchStartX: 0,
+        touchStartY: 0,
+        tabGuardInitialized: false,
+        flushingPending: false,
         lasttamper: 0,
         lastviolationreport: 0,
         lastheartbeat: 0,
@@ -139,29 +146,46 @@
     var questionCache = [];
     var questionsHidden = false;
     var lostFocusConsecutiveCount = 0;
+    var cachedIsMobile = null;
 
     /**
-     * Detect mobile browsers (Android Chrome, iOS Safari, coarse-pointer tablets/phones).
+     * Detect mobile browsers (Android Chrome, OEM browsers, iOS/iPadOS Safari including
+     * iPadOS with Magic Keyboard/mouse, and coarse-pointer tablets/phones).
+     *
+     * Memoized after the first evaluation to avoid repeated regex/matchMedia work.
      *
      * @return {boolean}
      */
     function isMobileBrowser() {
-        var ua = '';
-        if (typeof navigator !== 'undefined' && navigator && typeof navigator.userAgent === 'string') {
-            ua = navigator.userAgent;
-        } else if (window.navigator && typeof window.navigator.userAgent === 'string') {
-            ua = window.navigator.userAgent;
+        if (cachedIsMobile !== null) {
+            return cachedIsMobile;
+        }
+        var nav = (typeof navigator !== 'undefined' && navigator)
+            ? navigator
+            : (window.navigator || null);
+        var ua = (nav && typeof nav.userAgent === 'string') ? nav.userAgent : '';
+        if (nav && nav.userAgentData && nav.userAgentData.mobile === true) {
+            cachedIsMobile = true;
+            return true;
         }
         if (/Android|iPhone|iPad|iPod|Mobile/i.test(ua)) {
+            cachedIsMobile = true;
+            return true;
+        }
+        var maxTouch = (nav && typeof nav.maxTouchPoints === 'number') ? nav.maxTouchPoints : 0;
+        if (/Macintosh/i.test(ua) && maxTouch > 1) {
+            cachedIsMobile = true;
             return true;
         }
         try {
             if (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches) {
+                cachedIsMobile = true;
                 return true;
             }
         } catch (e) {
             // Ignore matchMedia errors.
         }
+        cachedIsMobile = false;
         return false;
     }
 
@@ -358,8 +382,10 @@
             }
             return;
         }
-        // Lock-pause: while screen is locked, only overlayremoved violations may be sent.
-        if (action === 'violation' && state.locked && (!extra || extra.eventtype !== 'overlayremoved')) {
+        // Lock-pause: while screen is confirmed locked, only overlayremoved violations may be sent.
+        // Provisional locks (offline queue flush) are still permitted to sync to the server.
+        if (action === 'violation' && state.locked && !state.provisional
+                && (!extra || extra.eventtype !== 'overlayremoved')) {
             if (typeof callback === 'function') {
                 callback(new Error('locked'));
             }
@@ -443,12 +469,42 @@
         try {
             window.localStorage.removeItem(storageKey());
             window.localStorage.removeItem(storageKey() + '_queue');
+            window.localStorage.removeItem(TAB_SIGNAL_KEY);
         } catch (e) {
             // Storage can be disabled, ignore.
         }
         try {
             window.sessionStorage.removeItem(storageKey());
             window.sessionStorage.removeItem(storageKey() + '_queue');
+        } catch (e) {
+            // Storage can be disabled, ignore.
+        }
+    }
+
+    /**
+     * Cancel any short-lived provisional mobile touch tap buffer.
+     */
+    function clearTouchTapPending() {
+        state.touchTapPendingUntil = 0;
+        state.touchTapTarget = null;
+    }
+
+    /**
+     * True only during the brief 600ms window between touchstart and click on a
+     * legitimate quiz navigation button (immediately cancelled on drag/scroll/cancel).
+     *
+     * @return {boolean}
+     */
+    function isTouchTapPending() {
+        return state.touchTapPendingUntil > 0 && nowMs() < state.touchTapPendingUntil;
+    }
+
+    /**
+     * Remove the cross-page navigation marker from sessionStorage.
+     */
+    function clearNavMarker() {
+        try {
+            window.sessionStorage.removeItem(NAV_MARKER_KEY);
         } catch (e) {
             // Storage can be disabled, ignore.
         }
@@ -508,6 +564,10 @@
 
     /**
      * Release the navigation kill-switch.
+     *
+     * If a beforeunload/pagehide unload was cancelled (e.g. user clicked Cancel on
+     * Moodle's "Leave site?" prompt), re-establish the Single-Tab Guard lease so
+     * duplicate-tab protection stays active.
      */
     function releaseNavigation() {
         if (state.navigatingResetTimer) {
@@ -516,6 +576,9 @@
         }
         state.isNavigating = false;
         state.isUnloading = false;
+        if (state.tabGuardInitialized && !state.isDuplicateTab && !state.tabLeaseTimer) {
+            startTabLease();
+        }
     }
 
     /**
@@ -657,6 +720,11 @@
                 // Storage can be disabled, ignore.
             }
             broadcastTabSignal('released');
+            try {
+                window.localStorage.removeItem(TAB_SIGNAL_KEY);
+            } catch (e) {
+                // Storage can be disabled, ignore.
+            }
         }
     }
 
@@ -775,7 +843,10 @@
         broadcastTabSignal('takeover');
         trace('dup-takeover');
 
-        if (!state.locked) {
+        // Prevent brief flash of question text if a server penalty is currently active.
+        if (remaining() > 0 || state.locked) {
+            lockScreen(state.penaltyuntil, state.violationcount || 1, state.provisional);
+        } else {
             restoreQuestions(true);
         }
         try {
@@ -786,7 +857,7 @@
             // Ignore focus restrictions.
         }
         syncFocusEdgeState();
-        heartbeat();
+        heartbeat(true);
     }
 
     /**
@@ -820,6 +891,7 @@
      * @return {boolean} true if this tab is the active owner, false if duplicate.
      */
     function initSingleTabGuard() {
+        state.tabGuardInitialized = true;
         if (!tabChannel && typeof window.BroadcastChannel === 'function') {
             try {
                 tabChannel = new window.BroadcastChannel(TAB_CHANNEL_NAME);
@@ -841,6 +913,12 @@
             broadcastTabSignal('hello');
             enterDuplicateTabMode();
             return false;
+        }
+
+        // If returning from BFCache after the other tab was closed, clear duplicate-tab state.
+        if (state.isDuplicateTab) {
+            state.isDuplicateTab = false;
+            removeDuplicateTabOverlay();
         }
 
         startTabLease();
@@ -977,6 +1055,11 @@
         }
         // TRUE edge-triggered guard for windowblur: require prior real focus (and user interaction on mobile).
         if (type === 'windowblur') {
+            if (isMobileBrowser() && isTouchTapPending()) {
+                trace('skip-touch-tap:' + type);
+                cancelPendingViolation();
+                return;
+            }
             if (!state.wasFocused || state.focusViolationFired) {
                 trace('skip-edge:' + type);
                 cancelPendingViolation();
@@ -1049,6 +1132,56 @@
     }
 
     /**
+     * Validate whether an anchor element is a legitimate internal Moodle quiz navigation link.
+     *
+     * Only allows same-tab links pointing to /mod/quiz/attempt.php or /mod/quiz/summary.php
+     * inside quiz navigation containers (#mod_quiz_navblock, .othernav) or marked as
+     * .qnbutton / .endtestlink. Arbitrary page links (navbar, logo, breadcrumb, links in
+     * question text, or target="_blank") are strictly rejected.
+     *
+     * @param {Element} link anchor element.
+     * @return {boolean}
+     */
+    function isQuizNavLink(link) {
+        if (!link || !link.nodeName || link.nodeName.toLowerCase() !== 'a') {
+            return false;
+        }
+        var targetAttr = (link.getAttribute('target') || '').trim().toLowerCase();
+        if (targetAttr === '_blank') {
+            return false;
+        }
+        var href = (link.getAttribute('href') || '').trim();
+        var lowerHref = href.toLowerCase();
+        if (!href || href === '#' || href.indexOf('#') === 0 || lowerHref.indexOf('javascript:') === 0) {
+            return false;
+        }
+        var isQuizUrl = lowerHref.indexOf('/mod/quiz/attempt.php') !== -1
+            || lowerHref.indexOf('/mod/quiz/summary.php') !== -1
+            || lowerHref.indexOf('attempt.php?') !== -1
+            || lowerHref.indexOf('summary.php?') !== -1;
+        if (!isQuizUrl) {
+            return false;
+        }
+        if (typeof link.closest === 'function') {
+            return !!(link.closest('#mod_quiz_navblock, .othernav')
+                || link.closest('.qnbutton, .endtestlink'));
+        }
+        var cur = link;
+        while (cur && cur !== document) {
+            var cid = cur.id || '';
+            var ccls = typeof cur.className === 'string' ? cur.className : '';
+            if (cid === 'mod_quiz_navblock'
+                    || ccls.indexOf('othernav') !== -1
+                    || ccls.indexOf('qnbutton') !== -1
+                    || ccls.indexOf('endtestlink') !== -1) {
+                return true;
+            }
+            cur = cur.parentNode;
+        }
+        return false;
+    }
+
+    /**
      * Find if an element or any of its ancestors is a legitimate Moodle quiz navigation target.
      *
      * @param {Element} target clicked element.
@@ -1058,40 +1191,36 @@
         if (!target || target === document) {
             return null;
         }
-        var navSelector = '.qnbutton, .mod_quiz-next-nav, .mod_quiz-prev-nav, '
+        var btnSelector = '.mod_quiz-next-nav, .mod_quiz-prev-nav, '
             + '#mod_quiz-next-nav, #mod_quiz-prev-nav, '
             + 'input[name="next"], input[name="previous"], button[name="next"], button[name="previous"], '
-            + '.submitbtns input[type="submit"], .submitbtns button[type="submit"], .endtestlink';
+            + '.submitbtns input[type="submit"], .submitbtns button[type="submit"]';
         if (typeof target.closest === 'function') {
             if (target.closest('.tox, .tox-tinymce, .editor_atto')) {
                 return null;
             }
-            var navBtn = target.closest(navSelector);
+            var navBtn = target.closest(btnSelector);
             if (navBtn) {
                 return navBtn;
             }
             var link = target.closest('a');
-            if (link) {
-                var href = link.getAttribute('href') || '';
-                href = href.trim();
-                if (href && href !== '#' && href.indexOf('#') !== 0 && href.indexOf('javascript:') !== 0) {
-                    return link;
-                }
+            if (link && isQuizNavLink(link)) {
+                return link;
             }
             return null;
         }
         var cur = target;
         while (cur && cur !== document) {
             var tag = cur.nodeName ? cur.nodeName.toLowerCase() : '';
-            var cls = cur.className || '';
+            var cls = typeof cur.className === 'string' ? cur.className : '';
             var elId = cur.id || '';
-            if (typeof cls === 'string' && (cls.indexOf('tox') !== -1 || cls.indexOf('editor_atto') !== -1)) {
+            if (cls.indexOf('tox') !== -1 || cls.indexOf('editor_atto') !== -1) {
                 return null;
             }
             if (elId === 'mod_quiz-next-nav' || elId === 'mod_quiz-prev-nav') {
                 return cur;
             }
-            if (typeof cls === 'string' && (cls.indexOf('qnbutton') !== -1 || cls.indexOf('mod_quiz') !== -1 || cls.indexOf('endtestlink') !== -1)) {
+            if (cls.indexOf('mod_quiz-next-nav') !== -1 || cls.indexOf('mod_quiz-prev-nav') !== -1) {
                 return cur;
             }
             if ((tag === 'input' || tag === 'button') && (cur.name === 'next' || cur.name === 'previous')) {
@@ -1107,11 +1236,7 @@
                 }
             }
             if (tag === 'a') {
-                var aHref = cur.getAttribute('href') || '';
-                aHref = aHref.trim();
-                if (aHref && aHref !== '#' && aHref.indexOf('#') !== 0 && aHref.indexOf('javascript:') !== 0) {
-                    return cur;
-                }
+                return isQuizNavLink(cur) ? cur : null;
             }
             cur = cur.parentNode;
         }
@@ -1126,6 +1251,7 @@
         if (responseForm && !responseForm.__examguardBound) {
             responseForm.__examguardBound = true;
             responseForm.addEventListener('submit', function() {
+                clearTouchTapPending();
                 markNavigating();
             }, true);
         }
@@ -1212,6 +1338,36 @@
     }
 
     /**
+     * Safely read the offline pending violation queue from localStorage.
+     *
+     * Always returns an Array, even if localStorage contains corrupted non-array JSON.
+     *
+     * @return {Array}
+     */
+    function readPendingQueue() {
+        var key = storageKey() + '_queue';
+        var queue = [];
+        try {
+            var parsed = JSON.parse(window.localStorage.getItem(key) || '[]');
+            if (Object.prototype.toString.call(parsed) === '[object Array]') {
+                queue = parsed;
+            }
+        } catch (e) {
+            queue = [];
+        }
+        return queue;
+    }
+
+    /**
+     * True when at least one unsynced offline violation is waiting in localStorage.
+     *
+     * @return {boolean}
+     */
+    function hasPendingQueue() {
+        return readPendingQueue().length > 0;
+    }
+
+    /**
      * Remember a violation that could not be sent to the server yet.
      *
      * @param {string} type event type.
@@ -1220,17 +1376,12 @@
         if (state.isDuplicateTab || state.isNavigating || state.isUnloading) {
             return;
         }
-        if (state.locked && type !== 'overlayremoved') {
+        if (state.locked && !state.provisional && type !== 'overlayremoved') {
             return;
         }
         var key = storageKey() + '_queue';
-        var queue = [];
-        try {
-            queue = JSON.parse(window.localStorage.getItem(key) || '[]');
-        } catch (e) {
-            queue = [];
-        }
-        if (!queue || queue.length > 20) {
+        var queue = readPendingQueue();
+        if (queue.length > 20) {
             queue = [];
         }
         queue.push({type: type, ts: nowMs()});
@@ -1245,41 +1396,40 @@
      * Re-send the oldest queued violation when the network is back.
      */
     function flushPending() {
-        if (state.isDuplicateTab) {
+        if (state.isDuplicateTab || state.flushingPending) {
             return;
         }
         var key = storageKey() + '_queue';
-        var queue = [];
-        try {
-            queue = JSON.parse(window.localStorage.getItem(key) || '[]');
-        } catch (e) {
+        var queue = readPendingQueue();
+        if (!queue.length) {
             return;
         }
-        if (!queue || !queue.length) {
-            return;
-        }
-        // Never replay a queued violation while a quiz page is being swapped or already locked.
+        // Never replay a queued violation while a quiz page is being swapped.
         if (state.isNavigating || state.isUnloading || isBootGrace() || isNavigationWindow()) {
             window.setTimeout(flushPending, 1200);
             return;
         }
-        try {
-            window.localStorage.removeItem(key);
-        } catch (e) {
-            // Storage can be disabled, ignore.
-        }
-        var queuedType = queue[0].type || 'tabswitch';
-        if (state.locked && queuedType !== 'overlayremoved') {
+        var queuedType = (queue[0] && queue[0].type) ? queue[0].type : 'tabswitch';
+        if (state.locked && !state.provisional && queuedType !== 'overlayremoved') {
             return;
         }
-        sendAction('violation', {eventtype: queuedType}, function(error, data) {
+        state.flushingPending = true;
+        sendAction('violation', {eventtype: queuedType, meta: navDiagnostics(queuedType)}, function(error, data) {
+            state.flushingPending = false;
             if (error || !data || data.status !== 'ok') {
                 return;
+            }
+            try {
+                window.localStorage.removeItem(key);
+            } catch (e) {
+                // Storage can be disabled, ignore.
             }
             state.provisional = false;
             applyServerState(data);
             if (data.remaining > 0) {
                 lockScreen(data.penaltyuntil, data.violationcount, false);
+            } else if (state.locked) {
+                unlockScreen(data);
             }
             startHeartbeat();
         });
@@ -1463,40 +1613,54 @@
     }
 
     /**
-     * Capture original question HTML from all .qtext elements before any hiding occurs.
+     * Build the localized blocked-question notice element.
+     *
+     * @param {string} noticeText localized placeholder string.
+     * @return {HTMLSpanElement}
+     */
+    function createBlockedNoticeSpan(noticeText) {
+        var span = document.createElement('span');
+        span.className = 'examguard-blocked-notice';
+        span.style.cssText = 'display:inline-block;padding:12px 16px;background:#fff3cd;'
+            + 'color:#856404;border:1px solid #ffeeba;border-radius:4px;font-weight:bold;margin:8px 0;';
+        span.textContent = noticeText;
+        return span;
+    }
+
+    /**
+     * Register all .qtext elements for DocumentFragment-based DOM swapping.
      */
     function captureQuestions() {
         if (questionsHidden) {
             return;
         }
-        var blockedNotice = getQuestionBlockedNotice();
         var nodes = document.querySelectorAll('.qtext');
         for (var i = 0; i < nodes.length; i++) {
             var el = nodes[i];
-            if (el.innerHTML && (el.innerHTML.indexOf(blockedNotice) !== -1
-                    || el.innerHTML.indexOf('examguard-blocked-notice') !== -1
-                    || el.innerHTML.indexOf(QUESTION_BLOCKED_NOTICE) !== -1)) {
-                continue;
-            }
             var found = false;
             for (var j = 0; j < questionCache.length; j++) {
                 if (questionCache[j].el === el) {
                     found = true;
-                    questionCache[j].html = el.innerHTML;
                     break;
                 }
             }
             if (!found) {
                 questionCache.push({
                     el: el,
-                    html: el.innerHTML
+                    frag: null,
+                    hidden: false
                 });
             }
         }
     }
 
     /**
-     * Temporarily swap all .qtext innerHTML with a placeholder when focus or visibility is lost.
+     * Temporarily move all live child nodes of .qtext into detached DocumentFragments
+     * and show a security placeholder when focus or visibility is lost.
+     *
+     * Detaching live DOM nodes (instead of overwriting innerHTML) preserves live student
+     * input values (.value / .selectedIndex), drag-and-drop listeners (ddwtos), MathJax
+     * nodes, and media element state while keeping question content out of the live DOM.
      */
     function hideQuestions() {
         if (questionsHidden) {
@@ -1508,17 +1672,25 @@
         captureQuestions();
         questionsHidden = true;
         var blockedNotice = getQuestionBlockedNotice();
+        state.internalmutation = true;
         for (var i = 0; i < questionCache.length; i++) {
             var item = questionCache[i];
-            if (item.el) {
-                item.el.innerHTML = '<span class="examguard-blocked-notice" style="display:inline-block;padding:12px 16px;background:#fff3cd;color:#856404;border:1px solid #ffeeba;border-radius:4px;font-weight:bold;margin:8px 0;">'
-                    + blockedNotice + '</span>';
+            if (!item.el || item.hidden) {
+                continue;
             }
+            var frag = document.createDocumentFragment();
+            while (item.el.firstChild) {
+                frag.appendChild(item.el.firstChild);
+            }
+            item.frag = frag;
+            item.hidden = true;
+            item.el.appendChild(createBlockedNoticeSpan(blockedNotice));
         }
+        state.internalmutation = false;
     }
 
     /**
-     * Restore original question innerHTML once focus is returned and page is not locked.
+     * Re-attach original live question DocumentFragments once focus returns and page is unlocked.
      *
      * @param {boolean} force optional flag to restore immediately on unlock/takeover.
      */
@@ -1537,13 +1709,23 @@
         if (!force && isMobileBrowser() && document.visibilityState === 'hidden') {
             return;
         }
+        state.internalmutation = true;
         for (var i = 0; i < questionCache.length; i++) {
             var item = questionCache[i];
-            if (item.el) {
-                item.el.innerHTML = item.html;
+            if (!item.el || !item.hidden) {
+                continue;
             }
+            while (item.el.firstChild) {
+                item.el.removeChild(item.el.firstChild);
+            }
+            if (item.frag) {
+                item.el.appendChild(item.frag);
+                item.frag = null;
+            }
+            item.hidden = false;
         }
         questionsHidden = false;
+        state.internalmutation = false;
     }
 
     var SKIP_TAGS = ['script', 'style', 'code', 'pre', 'textarea', 'input', 'select', 'option',
@@ -1593,6 +1775,11 @@
             }
             var text = node.nodeValue;
             if (!text || text.length < 2) {
+                continue;
+            }
+            // Idempotent guard: never insert ZWSP twice even if DOM nodes are re-rendered.
+            if (text.indexOf(ZWSP) !== -1) {
+                node.__examguardZwsp = true;
                 continue;
             }
             // Drag and drop question types rely on [[1]] placeholders, never touch them.
@@ -1656,6 +1843,9 @@
         if (!isWatermarkEnabled()) {
             return;
         }
+        if (document.visibilityState === 'hidden') {
+            return;
+        }
         var layer = document.getElementById(WATERMARK_ID);
         if (!layer) {
             return;
@@ -1669,12 +1859,19 @@
         var rows = Math.max(1, Math.ceil(height / tileheight));
         var desired = columns * rows;
         if (desired > 60) {
-            return;
+            // Scale spacing proportionally on 4K/ultrawide displays while capping tiles at 60.
+            var scale = Math.sqrt(desired / 60);
+            tilewidth = Math.ceil(tilewidth * scale);
+            tileheight = Math.ceil(tileheight * scale);
+            columns = Math.max(1, Math.ceil(width / tilewidth));
+            rows = Math.max(1, Math.ceil(height / tileheight));
+            desired = Math.min(60, columns * rows);
         }
 
         var user = cfg.user || {};
         var text = (user.fullname || '') + ' | ' + (user.username || '') + ' | IP ' + (user.ip || '')
             + ' | ' + formatTimestamp(serverNow());
+        var opacityVal = String(settings.watermarkopacity || 0.12);
 
         while (layer.childNodes.length > desired) {
             layer.removeChild(layer.lastChild);
@@ -1686,6 +1883,7 @@
                 + 'font-family:Arial,Helvetica,sans-serif;color:#000;'
                 + 'transform:rotate(-24deg);transform-origin:center;'
                 + 'user-select:none;-webkit-user-select:none;pointer-events:none;';
+            tile.appendChild(document.createTextNode(text));
             layer.appendChild(tile);
         }
 
@@ -1693,10 +1891,25 @@
             var node = layer.childNodes[index];
             var column = index % columns;
             var row = Math.floor(index / columns);
-            node.style.left = (column * tilewidth) + 'px';
-            node.style.top = (row * tileheight) + 'px';
-            node.style.opacity = String(settings.watermarkopacity || 0.12);
-            node.textContent = text;
+            var leftVal = (column * tilewidth) + 'px';
+            var topVal = (row * tileheight) + 'px';
+            if (node.style.left !== leftVal) {
+                node.style.left = leftVal;
+            }
+            if (node.style.top !== topVal) {
+                node.style.top = topVal;
+            }
+            if (node.style.opacity !== opacityVal) {
+                node.style.opacity = opacityVal;
+            }
+            // Mutate existing Text nodeValue in-place so childList MutationObservers do not fire every second.
+            if (node.firstChild && node.firstChild.nodeType === 3) {
+                if (node.firstChild.nodeValue !== text) {
+                    node.firstChild.nodeValue = text;
+                }
+            } else {
+                node.textContent = text;
+            }
         }
     }
 
@@ -1827,31 +2040,125 @@
     }
 
     /**
+     * Extract client coordinates from touch or pointer events safely.
+     *
+     * @param {Event} event touch or pointer event.
+     * @return {Object|null} {x, y} or null.
+     */
+    function getEventPoint(event) {
+        if (!event) {
+            return null;
+        }
+        var pt = null;
+        if (event.touches && event.touches.length > 0) {
+            pt = event.touches[0];
+        } else if (event.changedTouches && event.changedTouches.length > 0) {
+            pt = event.changedTouches[0];
+        } else if (typeof event.clientX === 'number' && typeof event.clientY === 'number') {
+            pt = event;
+        }
+        if (!pt || typeof pt.clientX !== 'number' || typeof pt.clientY !== 'number') {
+            return null;
+        }
+        return {x: pt.clientX, y: pt.clientY};
+    }
+
+    /**
      * Monitor tab switches, window blurs and page visibility.
      */
     function setupAfkDetector() {
         attachResponseFormListeners();
 
-        // Listen for early user interactions (mousedown, touchstart, pointerdown)
-        // on all possible quiz navigation elements (buttons, links, question numbers)
-        // to set isNavigating = true before the browser begins page teardown.
-        function onEarlyNavInteraction(event) {
+        // Register real user activity on mouse/touch/pointer without activating the
+        // 10-second navigation kill-switch (prevents touch-and-drag / mousedown-and-drag bypass).
+        document.addEventListener('mousedown', function() {
             onUserActivityResetFocus(true);
-            if (findNavElement(event.target)) {
-                markNavigating();
+        }, true);
+
+        function onTouchOrPointerStart(event) {
+            onUserActivityResetFocus(true);
+            if (event && event.type === 'pointerdown' && event.pointerType
+                    && event.pointerType !== 'touch' && event.pointerType !== 'pen') {
+                return;
+            }
+            var navEl = findNavElement(event ? event.target : null);
+            if (!navEl) {
+                clearTouchTapPending();
+                return;
+            }
+            var pt = getEventPoint(event);
+            state.touchTapTarget = navEl;
+            state.touchTapPendingUntil = nowMs() + TOUCH_TAP_PENDING_MS;
+            state.touchStartX = pt ? pt.x : 0;
+            state.touchStartY = pt ? pt.y : 0;
+        }
+
+        function onTouchOrPointerMove(event) {
+            if (!state.touchTapTarget) {
+                return;
+            }
+            var pt = getEventPoint(event);
+            if (!pt) {
+                return;
+            }
+            if (Math.abs(pt.x - state.touchStartX) > 10 || Math.abs(pt.y - state.touchStartY) > 10) {
+                clearTouchTapPending();
             }
         }
 
-        document.addEventListener('mousedown', onEarlyNavInteraction, true);
-        document.addEventListener('touchstart', onEarlyNavInteraction, true);
-        if (window.PointerEvent) {
-            document.addEventListener('pointerdown', onEarlyNavInteraction, true);
+        function onTouchOrPointerEnd(event) {
+            if (!state.touchTapTarget) {
+                return;
+            }
+            var pt = getEventPoint(event);
+            if (pt && (Math.abs(pt.x - state.touchStartX) > 10 || Math.abs(pt.y - state.touchStartY) > 10)) {
+                clearTouchTapPending();
+                return;
+            }
+            if (event && event.type === 'pointerup' && event.target) {
+                var inside = (event.target === state.touchTapTarget)
+                    || (typeof state.touchTapTarget.contains === 'function'
+                        && state.touchTapTarget.contains(event.target));
+                if (!inside) {
+                    clearTouchTapPending();
+                }
+            }
         }
-        document.addEventListener('click', onEarlyNavInteraction, true);
+
+        document.addEventListener('touchstart', onTouchOrPointerStart, true);
+        document.addEventListener('touchmove', onTouchOrPointerMove, true);
+        document.addEventListener('touchend', onTouchOrPointerEnd, true);
+        document.addEventListener('touchcancel', clearTouchTapPending, true);
+        if (window.PointerEvent) {
+            document.addEventListener('pointerdown', onTouchOrPointerStart, true);
+            document.addEventListener('pointermove', onTouchOrPointerMove, true);
+            document.addEventListener('pointerup', onTouchOrPointerEnd, true);
+            document.addEventListener('pointercancel', clearTouchTapPending, true);
+        }
+
+        // Only plain left-click without modifiers on a legitimate quiz navigation element
+        // activates markNavigating(). Ctrl/Cmd/Shift/middle-click never grant navigation grace.
+        document.addEventListener('click', function(event) {
+            onUserActivityResetFocus(true);
+            clearTouchTapPending();
+            var isPlainLeftClick = event
+                && (typeof event.button !== 'number' || event.button === 0)
+                && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey;
+            if (isPlainLeftClick && findNavElement(event.target)) {
+                markNavigating();
+            }
+        }, true);
+
         document.addEventListener('keydown', function(event) {
             onUserActivityResetFocus(true);
+            if (!event || event.ctrlKey || event.metaKey || event.altKey) {
+                return;
+            }
             if (event.key === 'Enter' || event.keyCode === 13 || event.key === ' ' || event.keyCode === 32) {
-                onEarlyNavInteraction(event);
+                if (findNavElement(event.target)) {
+                    clearTouchTapPending();
+                    markNavigating();
+                }
             }
         }, true);
 
@@ -1859,6 +2166,7 @@
         document.addEventListener('submit', function(event) {
             if (!event || !event.target || typeof event.target.closest !== 'function'
                     || !event.target.closest('.tox, .editor_atto')) {
+                clearTouchTapPending();
                 markNavigating();
             }
         }, true);
@@ -1866,29 +2174,38 @@
         // When page unload starts, cancel any scheduled violation and release tab lease.
         window.addEventListener('beforeunload', function() {
             // Covers slow load-balancer page swaps as well as cancelled unload dialogs.
+            clearTouchTapPending();
             markUnloading(FORM_NAV_GRACE_MS);
         });
 
         window.addEventListener('pagehide', function() {
             trace('pagehide');
+            clearTouchTapPending();
             markUnloading(FORM_NAV_GRACE_MS);
         });
 
-        // Page restored from the back/forward cache: detection and lease must be alive again.
+        // Page restored from the back/forward cache: reset stale flags, revive Single-Tab
+        // Guard, and always confirm penalty status with the server immediately.
         window.addEventListener('pageshow', function(event) {
             if (event && event.persisted) {
+                trace('pageshow-bfcache');
+                clearNavMarker();
+                clearTouchTapPending();
                 releaseNavigation();
-                initSingleTabGuard();
-                if (state.isDuplicateTab) {
+                state.heartbeatsinflight = false;
+                var isOwner = initSingleTabGuard();
+                if (!isOwner || state.isDuplicateTab) {
                     return;
                 }
                 syncFocusEdgeState();
-                if (state.locked) {
-                    requestHeartbeat();
-                } else if (isMobileBrowser() || typeof document.hasFocus !== 'function' || document.hasFocus()) {
-                    restoreQuestions();
-                }
+                heartbeat(true);
             }
+        });
+
+        // Flush any queued offline violations the instant network connectivity returns.
+        window.addEventListener('online', function() {
+            trace('online');
+            flushPending();
         });
 
         document.addEventListener('visibilitychange', function() {
@@ -1933,6 +2250,10 @@
             // On mobile browsers: require explicit interaction + sustained 2000ms blur while visible,
             // and do NOT prematurely wipe question text on transient blur.
             if (isMobileBrowser()) {
+                if (isTouchTapPending()) {
+                    trace('skip-mobile-touchtap');
+                    return;
+                }
                 if (!state.hasUserInteracted) {
                     trace('skip-mobile-nointeract');
                     return;
@@ -2237,9 +2558,14 @@
 
     /**
      * Ask the server for the authoritative remaining time.
+     *
+     * @param {boolean} force optional flag to run immediately even if another check was pending.
      */
-    function heartbeat() {
-        if (state.heartbeatsinflight || state.isDuplicateTab) {
+    function heartbeat(force) {
+        if (state.isDuplicateTab) {
+            return;
+        }
+        if (state.heartbeatsinflight && !force) {
             return;
         }
         state.heartbeatsinflight = true;
@@ -2260,9 +2586,19 @@
                 }
                 startHeartbeat();
             } else if (state.locked) {
+                // Never unlock while unsynced offline violations are still queued locally.
+                if (hasPendingQueue()) {
+                    flushPending();
+                    startHeartbeat();
+                    return;
+                }
                 unlockScreen(data);
             } else {
                 stopHeartbeat();
+                if (questionsHidden
+                        && (isMobileBrowser() || typeof document.hasFocus !== 'function' || document.hasFocus())) {
+                    restoreQuestions();
+                }
             }
         });
     }
@@ -2349,6 +2685,24 @@
     }
 
     /**
+     * True when a DOM node belongs to ExamGuard's own overlay or watermark containers.
+     *
+     * @param {Node} node DOM node.
+     * @return {boolean}
+     */
+    function isInternalUiNode(node) {
+        var cur = node;
+        while (cur && cur !== document) {
+            var elId = cur.id || '';
+            if (elId === WATERMARK_ID || elId === OVERLAY_ID || elId === DUPLICATE_OVERLAY_ID) {
+                return true;
+            }
+            cur = cur.parentNode;
+        }
+        return false;
+    }
+
+    /**
      * Watch for DOM changes: new question content and overlay tampering.
      */
     function setupMutationObserver() {
@@ -2356,7 +2710,25 @@
             return;
         }
 
-        var contentobserver = new MutationObserver(function() {
+        var contentobserver = new MutationObserver(function(mutations) {
+            if (state.internalmutation) {
+                return;
+            }
+            var hasExternalMutation = false;
+            if (mutations && mutations.length) {
+                for (var i = 0; i < mutations.length; i++) {
+                    var m = mutations[i];
+                    if (m && m.target && !isInternalUiNode(m.target)) {
+                        hasExternalMutation = true;
+                        break;
+                    }
+                }
+            } else {
+                hasExternalMutation = true;
+            }
+            if (!hasExternalMutation) {
+                return;
+            }
             if (state.contenttimer) {
                 return;
             }
@@ -2500,11 +2872,7 @@
         if (!state.locked && !state.isDuplicateTab) {
             syncFocusEdgeState();
         }
-        try {
-            window.sessionStorage.removeItem(NAV_MARKER_KEY);
-        } catch (e) {
-            // Storage can be disabled, ignore.
-        }
+        clearNavMarker();
         trace('doc-complete');
     }
 

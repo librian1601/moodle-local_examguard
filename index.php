@@ -600,7 +600,24 @@ $countdownjs = "(function(){"
     . "tick();window.setInterval(tick,1000);"
     . "})();";
 
+$canexportgrades = false;
+if ($courseid > 0) {
+    $exportcontext = ($context instanceof \context_course) ? $context : context_course::instance($courseid);
+    $canexportgrades = \local_examguard\grade_exporter::can_export($exportcontext);
+}
+
 echo $OUTPUT->header();
+if ($canexportgrades) {
+    $exporturl = new moodle_url('/local/examguard/export_grades.php', ['courseid' => $courseid]);
+    echo html_writer::div(
+        html_writer::link(
+            $exporturl,
+            get_string('exportgrades_btn', 'local_examguard'),
+            ['class' => 'btn btn-outline-success btn-sm']
+        ),
+        'd-flex justify-content-end mb-3'
+    );
+}
 echo html_writer::div(get_string('reportintro', 'local_examguard'), 'alert alert-info');
 echo $activepanel;
 echo $summaryhtml;

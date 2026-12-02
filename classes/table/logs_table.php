@@ -103,7 +103,8 @@ class logs_table extends \table_sql {
         $this->set_attribute('class', 'generaltable examguard-report-table');
 
         $fields = 'l.id, l.userid, l.courseid, l.cmid, l.quizid, l.attemptid, l.eventtype,'
-            . ' l.violationcount, l.penaltyuntil, l.ipaddress, l.useragent, l.timecreated,'
+            . ' l.violationcount, l.violationcount AS violations, l.penaltyuntil, l.ipaddress,'
+            . ' l.useragent, l.timecreated,'
             . ' u.firstname, u.lastname, u.firstnamephonetic, u.lastnamephonetic, u.middlename,'
             . ' u.alternatename, u.username, u.email,'
             . ' q.name AS quizname, c.fullname AS coursename,'
@@ -119,6 +120,36 @@ class logs_table extends \table_sql {
 
         $this->set_sql($fields, $from, $where, $params);
         $this->set_count_sql('SELECT COUNT(l.id) FROM ' . $from . ' WHERE ' . $where, $params);
+    }
+
+    /**
+     * Map sortable table column keys to unambiguous table-qualified SQL expressions.
+     *
+     * Prevents unknown-column errors on aliased keys (such as 'violations') and
+     * cross-table ambiguity on joined columns (such as 'timecreated' and 'penaltyuntil')
+     * across MySQL, MariaDB and PostgreSQL.
+     *
+     * @return string SQL ORDER BY fragment.
+     */
+    public function get_sql_sort() {
+        $sortmap = [
+            'violations'   => 'l.violationcount',
+            'penaltyuntil' => 'l.penaltyuntil',
+            'timecreated'  => 'l.timecreated',
+        ];
+
+        $mapped = [];
+        foreach ($this->get_sort_columns() as $column => $direction) {
+            if (isset($sortmap[$column])) {
+                $mapped[$sortmap[$column]] = $direction;
+            }
+        }
+
+        if (empty($mapped)) {
+            $mapped['l.timecreated'] = SORT_DESC;
+        }
+
+        return self::construct_order_by($mapped);
     }
 
     /**
@@ -215,7 +246,7 @@ class logs_table extends \table_sql {
      * @return string
      */
     public function col_violations(\stdClass $row): string {
-        return (string) (int) $row->violationcount;
+        return (string) (int) ($row->violations ?? $row->violationcount ?? 0);
     }
 
     /**

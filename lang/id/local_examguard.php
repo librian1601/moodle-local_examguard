@@ -197,6 +197,42 @@ $string['resetall_done']                  = 'Berhasil me-reset {$a} penalti akti
 $string['resetall_none']                  = 'Tidak ada penalti aktif yang perlu di-reset.';
 $string['historylogs_heading']            = 'Riwayat Pelanggaran & Audit';
 
+// Ekspor nilai & kecurangan ke Excel.
+$string['exportgrades_nav']                     = 'Ekspor nilai & kecurangan ExamGuard';
+$string['exportgrades_title']                   = 'Ekspor Nilai & Kecurangan (.xlsx)';
+$string['exportgrades_btn']                     = 'Ekspor Nilai & Kecurangan (.xlsx)';
+$string['exportgrades_intro']                   = 'Unduh file Excel (.xlsx) yang menggabungkan nilai kuis setiap siswa beserta jumlah pelanggaran ExamGuard per mapel/kuis.';
+$string['exportgrades_items_heading']           = 'Item nilai kuis yang disertakan';
+$string['exportgrades_toggleall']               = 'Pilih semua / Hapus semua';
+$string['exportgrades_group']                   = 'Grup kursus';
+$string['exportgrades_allparticipants']         = 'Semua peserta';
+$string['exportgrades_allmygroups']             = 'Semua grup saya';
+$string['exportgrades_classfilter']             = 'Filter kelas / Last name (opsional)';
+$string['exportgrades_classfilter_placeholder'] = 'misal 12 KA 1';
+$string['exportgrades_classfilter_help']        = 'Mencocokkan sebagian teks pada kolom Last name siswa (tidak peka huruf besar/kecil). Kosongkan untuk menyertakan semua siswa.';
+$string['exportgrades_layout']                  = 'Susunan kolom kecurangan';
+$string['exportgrades_layout_adjacent']         = 'Bersebelahan — letakkan kolom kecurangan langsung di sebelah kanan setiap kolom nilai mapel';
+$string['exportgrades_layout_grouped']          = 'Dikelompokkan — seluruh kolom nilai mapel di kiri, lalu blok kolom kecurangan di kanan';
+$string['exportgrades_options']                 = 'Kolom tambahan';
+$string['exportgrades_includetotal']            = 'Sertakan kolom "Total Kecurangan" (jumlah pelanggaran lintas semua mapel yang dicentang)';
+$string['exportgrades_includefrozen']           = 'Sertakan kolom waktu dibekukan dalam detik per mapel';
+$string['exportgrades_submit']                  = 'Unduh (.xlsx)';
+$string['exportgrades_back']                    = 'Kembali ke laporan ExamGuard';
+$string['exportgrades_noquizzes']               = 'Belum ada item nilai kuis yang ditemukan pada kursus ini.';
+$string['exportgrades_error_noitems']           = 'Silakan pilih minimal satu kuis untuk disertakan dalam ekspor.';
+$string['exportgrades_error_invalidgroup']      = 'Grup kursus yang dipilih tidak valid atau tidak dapat diakses.';
+$string['exportgrades_col_firstname']           = 'First name';
+$string['exportgrades_col_lastname']            = 'Last name';
+$string['exportgrades_col_idnumber']            = 'ID number';
+$string['exportgrades_col_institution']         = 'Institution';
+$string['exportgrades_col_department']          = 'Department';
+$string['exportgrades_col_email']               = 'Email address';
+$string['exportgrades_col_quizgrade']           = 'Quiz: {$a} (Real)';
+$string['exportgrades_col_violations']          = 'Kecurangan: {$a}';
+$string['exportgrades_col_frozen']              = 'Waktu Dibekukan (dtk): {$a}';
+$string['exportgrades_col_totalviolations']     = 'Total Kecurangan';
+$string['exportgrades_col_lastdownloaded']      = 'Last downloaded from this course';
+
 // Privacy API.
 $string['privacy:metadata'] = 'ExamGuard menyimpan peristiwa pelanggaran dan timer hukuman untuk setiap attempt kuis.';
 $string['privacy:metadata:local_examguard_logs'] = 'Log peristiwa pelanggaran yang tercatat selama pengerjaan kuis.';

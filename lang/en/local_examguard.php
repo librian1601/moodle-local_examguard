@@ -197,6 +197,42 @@ $string['resetall_done']                  = 'Reset {$a} active penalty(s). Viola
 $string['resetall_none']                  = 'No active penalties were found to reset.';
 $string['historylogs_heading']            = 'Violation & Audit History';
 
+// Grade & violation Excel export.
+$string['exportgrades_nav']                     = 'ExamGuard grade & violation export';
+$string['exportgrades_title']                   = 'Export Grades & Violations (.xlsx)';
+$string['exportgrades_btn']                     = 'Export Grades & Violations (.xlsx)';
+$string['exportgrades_intro']                   = 'Download an Excel (.xlsx) workbook combining each student\'s quiz grades with their ExamGuard violation counts per quiz.';
+$string['exportgrades_items_heading']           = 'Grade items to be included';
+$string['exportgrades_toggleall']               = 'Select all / Deselect all';
+$string['exportgrades_group']                   = 'Course group';
+$string['exportgrades_allparticipants']         = 'All participants';
+$string['exportgrades_allmygroups']             = 'All my groups';
+$string['exportgrades_classfilter']             = 'Class / Last name filter (optional)';
+$string['exportgrades_classfilter_placeholder'] = 'e.g. 12 KA 1';
+$string['exportgrades_classfilter_help']        = 'Matches any part of the student\'s Last name field (case-insensitive). Leave blank to include all students.';
+$string['exportgrades_layout']                  = 'Violation column layout';
+$string['exportgrades_layout_adjacent']         = 'Adjacent — place each quiz\'s violation column directly to the right of its grade column';
+$string['exportgrades_layout_grouped']          = 'Grouped — place all quiz grade columns first, followed by the violation columns on the right';
+$string['exportgrades_options']                 = 'Additional columns';
+$string['exportgrades_includetotal']            = 'Include "Total Violations" summary column across selected quizzes';
+$string['exportgrades_includefrozen']           = 'Include per-quiz frozen timer column (seconds)';
+$string['exportgrades_submit']                  = 'Download (.xlsx)';
+$string['exportgrades_back']                    = 'Back to ExamGuard report';
+$string['exportgrades_noquizzes']               = 'No quiz grade items were found in this course.';
+$string['exportgrades_error_noitems']           = 'Please select at least one quiz to include in the export.';
+$string['exportgrades_error_invalidgroup']      = 'The selected course group is invalid or not accessible.';
+$string['exportgrades_col_firstname']           = 'First name';
+$string['exportgrades_col_lastname']            = 'Last name';
+$string['exportgrades_col_idnumber']            = 'ID number';
+$string['exportgrades_col_institution']         = 'Institution';
+$string['exportgrades_col_department']          = 'Department';
+$string['exportgrades_col_email']               = 'Email address';
+$string['exportgrades_col_quizgrade']           = 'Quiz: {$a} (Real)';
+$string['exportgrades_col_violations']          = 'Violations: {$a}';
+$string['exportgrades_col_frozen']              = 'Frozen time (sec): {$a}';
+$string['exportgrades_col_totalviolations']     = 'Total Violations';
+$string['exportgrades_col_lastdownloaded']      = 'Last downloaded from this course';
+
 // Privacy API.
 $string['privacy:metadata'] = 'ExamGuard stores violation events and the penalty timer for each quiz attempt.';
 $string['privacy:metadata:local_examguard_logs'] = 'Log of violation events recorded during quiz attempts.';

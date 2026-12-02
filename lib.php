@@ -69,6 +69,18 @@ function local_examguard_extend_navigation_course($navigation, $course, $context
         'local_examguard_report',
         new pix_icon('i/report', '')
     );
+
+    if (has_capability('moodle/grade:viewall', $context)) {
+        $exporturl = new moodle_url('/local/examguard/export_grades.php', ['courseid' => $course->id]);
+        $navigation->add(
+            get_string('exportgrades_nav', 'local_examguard'),
+            $exporturl,
+            navigation_node::TYPE_SETTING,
+            null,
+            'local_examguard_export_grades',
+            new pix_icon('i/export', '')
+        );
+    }
 }
 
 /**

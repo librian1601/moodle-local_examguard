@@ -57,8 +57,10 @@
     // Moodle loads after processattempt.php can still see that the student arrived
     // there through an in-quiz navigation and not by leaving the exam.
     var NAV_MARKER_KEY = 'examguard_navigating_ts';
-    var NAV_GRACE_MS = 1000;
-    var BOOT_GRACE_MS = 800;
+    var FORM_NAV_GRACE_MS = 8000;
+    var NAV_GRACE_MS = FORM_NAV_GRACE_MS;
+    var BOOT_GRACE_MS = 2000;
+    var MOBILE_BLUR_DELAY_MS = 2000;
     var QUESTION_BLOCKED_NOTICE = '[Akses Soal Ditutup Sementara oleh Sistem Keamanan Ujian - Kembalikan Fokus ke Layar Ujian]';
 
     var OVERLAY_STYLE = 'position:fixed;left:0;top:0;width:100vw;height:100vh;background:#ffffff;'
@@ -100,6 +102,9 @@
         provisional: false,
         isDuplicateTab: false,
         focusViolationFired: false,
+        wasFocused: false,
+        hasUserInteracted: false,
+        bootComplete: false,
         unlockGraceUntil: 0,
         tabTakeoverTs: 0,
         penaltyuntil: cfg.penaltyuntil || 0,
@@ -134,6 +139,56 @@
     var questionCache = [];
     var questionsHidden = false;
     var lostFocusConsecutiveCount = 0;
+
+    /**
+     * Detect mobile browsers (Android Chrome, iOS Safari, coarse-pointer tablets/phones).
+     *
+     * @return {boolean}
+     */
+    function isMobileBrowser() {
+        var ua = '';
+        if (typeof navigator !== 'undefined' && navigator && typeof navigator.userAgent === 'string') {
+            ua = navigator.userAgent;
+        } else if (window.navigator && typeof window.navigator.userAgent === 'string') {
+            ua = window.navigator.userAgent;
+        }
+        if (/Android|iPhone|iPad|iPod|Mobile/i.test(ua)) {
+            return true;
+        }
+        try {
+            if (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches) {
+                return true;
+            }
+        } catch (e) {
+            // Ignore matchMedia errors.
+        }
+        return false;
+    }
+
+    /**
+     * True once the document has finished loading (document.readyState === 'complete').
+     *
+     * @return {boolean}
+     */
+    function isDocumentComplete() {
+        return !document.readyState || document.readyState === 'complete';
+    }
+
+    /**
+     * Synchronise edge-triggered focus flags against actual document.hasFocus().
+     *
+     * If document.hasFocus() is false at boot or right after unlockScreen(), mark
+     * focusViolationFired = true and wasFocused = false so ExamGuard NEVER triggers
+     * an automatic windowblur loop until the page genuinely receives focus first.
+     */
+    function syncFocusEdgeState() {
+        var currentlyFocused = (typeof document.hasFocus === 'function')
+            ? Boolean(document.hasFocus())
+            : false;
+        lostFocusConsecutiveCount = 0;
+        state.wasFocused = currentlyFocused;
+        state.focusViolationFired = !currentlyFocused;
+    }
 
     /**
      * Current client time in milliseconds.
@@ -700,7 +755,8 @@
         cancelPendingViolation();
         stopHeartbeat();
         lostFocusConsecutiveCount = 0;
-        state.focusViolationFired = false;
+        state.wasFocused = false;
+        state.focusViolationFired = true;
         hideQuestions();
         createDuplicateTabOverlay();
         trace('dup-enter');
@@ -713,8 +769,7 @@
         state.isDuplicateTab = false;
         state.tabTakeoverTs = nowMs();
         state.unlockGraceUntil = nowMs() + UNLOCK_GRACE_MS;
-        lostFocusConsecutiveCount = 0;
-        state.focusViolationFired = false;
+        state.hasUserInteracted = true;
         removeDuplicateTabOverlay();
         startTabLease();
         broadcastTabSignal('takeover');
@@ -723,6 +778,14 @@
         if (!state.locked) {
             restoreQuestions(true);
         }
+        try {
+            if (typeof window.focus === 'function') {
+                window.focus();
+            }
+        } catch (e) {
+            // Ignore focus restrictions.
+        }
+        syncFocusEdgeState();
         heartbeat();
     }
 
@@ -845,12 +908,17 @@
     function navDiagnostics(type) {
         var active = document.activeElement;
         var payload = {
-            v: 1,
+            v: 2,
             type: type,
+            mobile: isMobileBrowser(),
             vis: document.visibilityState,
             hasfocus: (typeof document.hasFocus === 'function') ? document.hasFocus() : null,
             ready: document.readyState,
+            readyState: document.readyState,
+            wasFocused: state.wasFocused,
+            hasUserInteracted: state.hasUserInteracted,
             bootgrace: isBootGrace(),
+            unlockgrace: isUnlockGrace(),
             navwindow: isNavigationWindow(),
             navmark: navMarkerAge(),
             navigating: state.isNavigating,
@@ -872,7 +940,7 @@
     }
 
     /**
-     * Schedule a violation with a grace period (120ms for tabswitch, 400ms for windowblur).
+     * Schedule a violation with a grace period (120ms for tabswitch, 400ms desktop / 2000ms mobile for windowblur).
      *
      * If the document is navigating between quiz pages or submitting answers, the
      * navigation handlers/beforeunload/pagehide events cancel this timer,
@@ -894,11 +962,31 @@
             cancelPendingViolation();
             return;
         }
+        // Defer all windowblur checks while document is still loading.
+        // tabswitch is NEVER subject to readyState or bootGrace.
+        if (type !== 'tabswitch' && !isDocumentComplete()) {
+            trace('skip-loading:' + type);
+            cancelPendingViolation();
+            return;
+        }
         // tabswitch is NEVER subject to bootGrace: editor init never hides visibilityState.
         if (isNavigationWindow() || (type !== 'tabswitch' && isBootGrace())) {
             trace('skip-grace:' + type);
             cancelPendingViolation();
             return;
+        }
+        // TRUE edge-triggered guard for windowblur: require prior real focus (and user interaction on mobile).
+        if (type === 'windowblur') {
+            if (!state.wasFocused || state.focusViolationFired) {
+                trace('skip-edge:' + type);
+                cancelPendingViolation();
+                return;
+            }
+            if (isMobileBrowser() && !state.hasUserInteracted) {
+                trace('skip-mobile-interact:' + type);
+                cancelPendingViolation();
+                return;
+            }
         }
         // Focus inside an Essay editor frame is not an AFK event (only while document.hasFocus() is true).
         // A visibilitychange to "hidden" is authoritative and must NEVER be filtered by editor focus.
@@ -913,8 +1001,8 @@
         }
         cancelPendingViolation();
         pendingViolationType = type;
-        // Tabswitch grace is shortened to 120ms (more than enough for beforeunload/pagehide).
-        var delay = (type === 'tabswitch') ? 120 : 400;
+        // Tabswitch grace is 120ms; windowblur grace is 2000ms on mobile (split-screen/floating app) and 400ms on desktop.
+        var delay = (type === 'tabswitch') ? 120 : (isMobileBrowser() ? MOBILE_BLUR_DELAY_MS : 400);
         pendingViolationTimer = window.setTimeout(function() {
             pendingViolationTimer = null;
             if (state.isDuplicateTab || state.isNavigating || state.isUnloading) {
@@ -926,6 +1014,10 @@
             if (type !== 'overlayremoved' && isUnlockGrace()) {
                 return;
             }
+            if (type !== 'tabswitch' && !isDocumentComplete()) {
+                trace('skip-loading-late:' + type);
+                return;
+            }
             if (isNavigationWindow() || (type !== 'tabswitch' && isBootGrace())) {
                 trace('skip-grace-late:' + type);
                 return;
@@ -933,6 +1025,15 @@
             // For tabswitch: do NOT abort if document is visible now. If it became hidden,
             // that was a tab switch or minimize and must be reported!
             if (type === 'windowblur') {
+                if (!state.wasFocused || state.focusViolationFired) {
+                    trace('skip-edge-late:' + type);
+                    return;
+                }
+                if (isMobileBrowser()) {
+                    if (!state.hasUserInteracted || document.visibilityState !== 'visible') {
+                        return;
+                    }
+                }
                 if (isEditorFocusElement()) {
                     trace('skip-editor-late:' + type);
                     return;
@@ -940,6 +1041,8 @@
                 if (typeof document.hasFocus === 'function' && document.hasFocus()) {
                     return;
                 }
+                state.focusViolationFired = true;
+                state.wasFocused = false;
             }
             reportViolation(type);
         }, delay);
@@ -955,11 +1058,15 @@
         if (!target || target === document) {
             return null;
         }
+        var navSelector = '.qnbutton, .mod_quiz-next-nav, .mod_quiz-prev-nav, '
+            + '#mod_quiz-next-nav, #mod_quiz-prev-nav, '
+            + 'input[name="next"], input[name="previous"], button[name="next"], button[name="previous"], '
+            + '.submitbtns input[type="submit"], .submitbtns button[type="submit"], .endtestlink';
         if (typeof target.closest === 'function') {
             if (target.closest('.tox, .tox-tinymce, .editor_atto')) {
                 return null;
             }
-            var navBtn = target.closest('.qnbutton, .mod_quiz-next-nav, .mod_quiz-prev-nav, .endtestlink, input[name="next"], input[name="previous"], button[name="next"], button[name="previous"]');
+            var navBtn = target.closest(navSelector);
             if (navBtn) {
                 return navBtn;
             }
@@ -977,14 +1084,27 @@
         while (cur && cur !== document) {
             var tag = cur.nodeName ? cur.nodeName.toLowerCase() : '';
             var cls = cur.className || '';
+            var elId = cur.id || '';
             if (typeof cls === 'string' && (cls.indexOf('tox') !== -1 || cls.indexOf('editor_atto') !== -1)) {
                 return null;
+            }
+            if (elId === 'mod_quiz-next-nav' || elId === 'mod_quiz-prev-nav') {
+                return cur;
             }
             if (typeof cls === 'string' && (cls.indexOf('qnbutton') !== -1 || cls.indexOf('mod_quiz') !== -1 || cls.indexOf('endtestlink') !== -1)) {
                 return cur;
             }
             if ((tag === 'input' || tag === 'button') && (cur.name === 'next' || cur.name === 'previous')) {
                 return cur;
+            }
+            if ((tag === 'input' || tag === 'button') && cur.type === 'submit') {
+                var p = cur.parentNode;
+                while (p && p !== document) {
+                    if (typeof p.className === 'string' && p.className.indexOf('submitbtns') !== -1) {
+                        return cur;
+                    }
+                    p = p.parentNode;
+                }
             }
             if (tag === 'a') {
                 var aHref = cur.getAttribute('href') || '';
@@ -1409,7 +1529,12 @@
         if (state.locked || state.isDuplicateTab) {
             return;
         }
-        if (!force && typeof document.hasFocus === 'function' && !document.hasFocus()) {
+        // On mobile browsers document.hasFocus() is frequently false even while the
+        // quiz tab is visible; restore whenever visibilityState is visible.
+        if (!force && !isMobileBrowser() && typeof document.hasFocus === 'function' && !document.hasFocus()) {
+            return;
+        }
+        if (!force && isMobileBrowser() && document.visibilityState === 'hidden') {
             return;
         }
         for (var i = 0; i < questionCache.length; i++) {
@@ -1594,6 +1719,27 @@
                         if (state.locked || state.isDuplicateTab || state.isNavigating || state.isUnloading) {
                             return;
                         }
+                        if (!isDocumentComplete() || isBootGrace() || isUnlockGrace() || isNavigationWindow()) {
+                            return;
+                        }
+                        if (!state.wasFocused || state.focusViolationFired) {
+                            return;
+                        }
+                        if (isMobileBrowser()) {
+                            if (!state.hasUserInteracted) {
+                                return;
+                            }
+                            window.setTimeout(function() {
+                                if (state.locked || state.isDuplicateTab || state.isNavigating || state.isUnloading) {
+                                    return;
+                                }
+                                if (typeof document.hasFocus === 'function' && !document.hasFocus()
+                                        && document.visibilityState === 'visible') {
+                                    scheduleViolation('windowblur');
+                                }
+                            }, 50);
+                            return;
+                        }
                         hideQuestions();
                         window.setTimeout(function() {
                             if (state.locked || state.isDuplicateTab || state.isNavigating || state.isUnloading) {
@@ -1612,32 +1758,48 @@
     }
 
     /**
-     * Active focus watchdog: runs every 200ms to detect Ask Gemini side panel or window blur.
-     * Edge-triggered: fires reportViolation('windowblur') once after 2 consecutive checks
-     * (400ms) with !hasFocus(), and will not fire again until focus returns to the document.
+     * Active focus watchdog (Desktop only): runs every 200ms to detect Chrome Desktop
+     * Ask Gemini side panel or window blur.
+     *
+     * Disabled on mobile browsers (Android/iOS) where document.hasFocus() frequently
+     * evaluates false after load/unlock/idle (tabswitch via visibilitychange remains
+     * 100% active on mobile).
+     *
+     * TRUE edge-triggered: fires reportViolation('windowblur') ONLY on a real transition
+     * from focused (state.wasFocused === true) to unfocused (!document.hasFocus()) after
+     * 2 consecutive checks (400ms) while document.readyState === 'complete'.
      */
     function startFocusWatchdog() {
         if (state.focuswatchdogtimer) {
             return;
         }
+        if (isMobileBrowser()) {
+            return;
+        }
         state.focuswatchdogtimer = window.setInterval(function() {
             attachEditorIframeListeners();
-            if (state.locked || state.isDuplicateTab || state.isNavigating
-                    || state.isUnloading || isBootGrace() || isUnlockGrace()) {
+            if (!isDocumentComplete() || state.locked || state.isDuplicateTab || state.isNavigating
+                    || state.isUnloading || isBootGrace() || isUnlockGrace() || isNavigationWindow()) {
                 lostFocusConsecutiveCount = 0;
                 return;
             }
             if (typeof document.hasFocus === 'function') {
                 if (!document.hasFocus()) {
+                    if (!state.wasFocused || state.focusViolationFired) {
+                        lostFocusConsecutiveCount = 0;
+                        return;
+                    }
                     lostFocusConsecutiveCount++;
                     hideQuestions();
-                    if (lostFocusConsecutiveCount >= 2 && !state.focusViolationFired) {
+                    if (lostFocusConsecutiveCount >= 2) {
                         lostFocusConsecutiveCount = 0;
                         state.focusViolationFired = true;
+                        state.wasFocused = false;
                         reportViolation('windowblur');
                     }
                 } else {
                     lostFocusConsecutiveCount = 0;
+                    state.wasFocused = true;
                     state.focusViolationFired = false;
                     if (!state.locked && !state.isDuplicateTab) {
                         restoreQuestions();
@@ -1648,12 +1810,19 @@
     }
 
     /**
-     * Reset edge-triggered focus state when active user interaction occurs in an unlocked active tab.
+     * Reset edge-triggered focus state when active user interaction or focus occurs
+     * in an unlocked active tab.
+     *
+     * @param {boolean} isInteraction true when triggered by pointer/touch/mouse/keyboard input.
      */
-    function onUserActivityResetFocus() {
+    function onUserActivityResetFocus(isInteraction) {
         if (!state.locked && !state.isDuplicateTab) {
             lostFocusConsecutiveCount = 0;
+            state.wasFocused = true;
             state.focusViolationFired = false;
+            if (isInteraction) {
+                state.hasUserInteracted = true;
+            }
         }
     }
 
@@ -1667,7 +1836,7 @@
         // on all possible quiz navigation elements (buttons, links, question numbers)
         // to set isNavigating = true before the browser begins page teardown.
         function onEarlyNavInteraction(event) {
-            onUserActivityResetFocus();
+            onUserActivityResetFocus(true);
             if (findNavElement(event.target)) {
                 markNavigating();
             }
@@ -1680,7 +1849,7 @@
         }
         document.addEventListener('click', onEarlyNavInteraction, true);
         document.addEventListener('keydown', function(event) {
-            onUserActivityResetFocus();
+            onUserActivityResetFocus(true);
             if (event.key === 'Enter' || event.keyCode === 13 || event.key === ' ' || event.keyCode === 32) {
                 onEarlyNavInteraction(event);
             }
@@ -1696,13 +1865,13 @@
 
         // When page unload starts, cancel any scheduled violation and release tab lease.
         window.addEventListener('beforeunload', function() {
-            // Short release: covers a cancelled "leave page?" dialog.
-            markUnloading(4000);
+            // Covers slow load-balancer page swaps as well as cancelled unload dialogs.
+            markUnloading(FORM_NAV_GRACE_MS);
         });
 
         window.addEventListener('pagehide', function() {
             trace('pagehide');
-            markUnloading(4000);
+            markUnloading(FORM_NAV_GRACE_MS);
         });
 
         // Page restored from the back/forward cache: detection and lease must be alive again.
@@ -1713,9 +1882,10 @@
                 if (state.isDuplicateTab) {
                     return;
                 }
+                syncFocusEdgeState();
                 if (state.locked) {
                     requestHeartbeat();
-                } else if (typeof document.hasFocus !== 'function' || document.hasFocus()) {
+                } else if (isMobileBrowser() || typeof document.hasFocus !== 'function' || document.hasFocus()) {
                     restoreQuestions();
                 }
             }
@@ -1737,6 +1907,8 @@
                 // Fast tab switch (< 120ms) or minimized window throttle must not evade penalty.
                 if (state.locked) {
                     requestHeartbeat();
+                } else if (isMobileBrowser()) {
+                    restoreQuestions(true);
                 } else if (typeof document.hasFocus !== 'function' || document.hasFocus()) {
                     restoreQuestions();
                 }
@@ -1748,12 +1920,34 @@
             if (state.locked || state.isDuplicateTab || state.isNavigating || state.isUnloading) {
                 return;
             }
-            // Point 2: boot grace holds back false windowblur during initial render.
-            if (isBootGrace() || isUnlockGrace()) {
+            // Defer all windowblur checks until document load completes and grace windows end.
+            if (!isDocumentComplete() || isBootGrace() || isUnlockGrace() || isNavigationWindow()) {
                 trace('skip-boot-blur');
                 return;
             }
-            // Point 3: Moodle moves the focus into the Essay editor (TinyMCE iframe or
+            // TRUE edge-triggered guard: ignore blur if document never held focus yet.
+            if (!state.wasFocused || state.focusViolationFired) {
+                trace('skip-unfocused-blur');
+                return;
+            }
+            // On mobile browsers: require explicit interaction + sustained 2000ms blur while visible,
+            // and do NOT prematurely wipe question text on transient blur.
+            if (isMobileBrowser()) {
+                if (!state.hasUserInteracted) {
+                    trace('skip-mobile-nointeract');
+                    return;
+                }
+                if (isEditorFocusElement()) {
+                    trace('skip-editor-blur');
+                    cancelPendingViolation();
+                    return;
+                }
+                if (document.visibilityState === 'visible') {
+                    scheduleViolation('windowblur');
+                }
+                return;
+            }
+            // Desktop: Moodle moves the focus into the Essay editor (TinyMCE iframe or
             // Atto) on load and when the student clicks the answer box. Browsers still
             // fire a window blur for that internal focus move, so it must not count.
             if (isEditorFocusElement()) {
@@ -1769,13 +1963,13 @@
 
         window.addEventListener('focus', function() {
             trace('focus');
-            onUserActivityResetFocus();
+            onUserActivityResetFocus(false);
             // Window regained focus: cancel pending blur violation
             if (pendingViolationType === 'windowblur') {
                 cancelPendingViolation();
             }
             if (!state.locked && !state.isDuplicateTab
-                    && (typeof document.hasFocus !== 'function' || document.hasFocus())) {
+                    && (isMobileBrowser() || typeof document.hasFocus !== 'function' || document.hasFocus())) {
                 restoreQuestions();
             }
         });
@@ -1800,9 +1994,13 @@
             trace('blocked-unlock-grace:' + type);
             return;
         }
+        if (type !== 'tabswitch' && type !== 'overlayremoved' && !isDocumentComplete()) {
+            trace('blocked-loading:' + type);
+            return;
+        }
 
         // Never lock the screen or report during quiz navigation window or non-tabswitch boot grace.
-        if (isNavigationWindow() || (type !== 'tabswitch' && isBootGrace())) {
+        if (isNavigationWindow() || (type !== 'tabswitch' && type !== 'overlayremoved' && isBootGrace())) {
             trace('blocked-report:' + type);
             return;
         }
@@ -2001,8 +2199,6 @@
         state.locked = false;
         state.provisional = false;
         state.penaltyuntil = 0;
-        lostFocusConsecutiveCount = 0;
-        state.focusViolationFired = false;
         state.unlockGraceUntil = nowMs() + UNLOCK_GRACE_MS;
 
         if (state.countdowntimer) {
@@ -2025,6 +2221,18 @@
         if (!state.isDuplicateTab) {
             restoreQuestions(true);
         }
+
+        // Attempt to return focus cleanly, then sync TRUE edge-triggered flags so that
+        // if document.hasFocus() remains false (common on Android/iOS or unfocused desktop),
+        // ExamGuard NEVER enters an automatic windowblur re-lock loop.
+        try {
+            if (typeof window.focus === 'function') {
+                window.focus();
+            }
+        } catch (e) {
+            // Ignore focus restrictions.
+        }
+        syncFocusEdgeState();
     }
 
     /**
@@ -2277,6 +2485,30 @@
     }
 
     /**
+     * Finalise boot grace and clear the cross-page navigation marker ONLY once the
+     * new document has reached readyState === 'complete'.
+     */
+    function onDocumentComplete() {
+        if (state.bootComplete) {
+            return;
+        }
+        if (!isDocumentComplete()) {
+            return;
+        }
+        state.bootComplete = true;
+        state.bootUntil = nowMs() + BOOT_GRACE_MS;
+        if (!state.locked && !state.isDuplicateTab) {
+            syncFocusEdgeState();
+        }
+        try {
+            window.sessionStorage.removeItem(NAV_MARKER_KEY);
+        } catch (e) {
+            // Storage can be disabled, ignore.
+        }
+        trace('doc-complete');
+    }
+
+    /**
      * Start everything once the DOM is ready.
      */
     function boot() {
@@ -2291,16 +2523,19 @@
             window.clearTimeout(window.__examguardFailsafe);
         }
 
-        // Point 2: boot grace holds back false windowblur during initial render (800ms).
-        state.bootUntil = nowMs() + BOOT_GRACE_MS;
         releaseNavigation();
         cancelPendingViolation();
+        syncFocusEdgeState();
 
-        // Immediately remove navigating marker so immunity doesn't persist.
-        try {
-            window.sessionStorage.removeItem(NAV_MARKER_KEY);
-        } catch (e) {
-            // Storage can be disabled, ignore.
+        // Keep sessionStorage NAV_MARKER_KEY intact until document.readyState === 'complete'
+        // (supports slow load-balancer navigation up to FORM_NAV_GRACE_MS = 8000ms), then
+        // start the 2000ms post-load windowblur boot grace.
+        if (isDocumentComplete()) {
+            onDocumentComplete();
+        } else {
+            state.bootUntil = nowMs() + FORM_NAV_GRACE_MS;
+            document.addEventListener('readystatechange', onDocumentComplete);
+            window.addEventListener('load', onDocumentComplete);
         }
 
         trace('boot');

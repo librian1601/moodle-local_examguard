@@ -81,14 +81,27 @@ class restore_local_examguard_plugin extends restore_local_plugin {
             \local_examguard\penalty_manager::DEFAULT_FREEZEMAX
         );
         $defaultwatermark = \local_examguard\penalty_manager::setting_bool('watermarkenabled', true) ? 1 : 0;
+        $defaulttokenenabled = \local_examguard\penalty_manager::setting_bool('tokenenabled', true) ? 1 : 0;
+        $defaulttokeninterval = max(
+            \local_examguard\penalty_manager::MIN_TOKENINTERVAL,
+            \local_examguard\penalty_manager::setting_int(
+                'tokeninterval',
+                \local_examguard\penalty_manager::DEFAULT_TOKENINTERVAL
+            )
+        );
 
-        $enabled    = !empty($data->enabled) ? 1 : 0;
-        $penalty    = max(1, (int) ($data->penaltyseconds ?? $defaultpenalty));
-        $maxpenalty = max($penalty, (int) ($data->maxpenaltyseconds ?? $defaultmaxpenalty));
-        $freeze     = max(0, (int) ($data->freezetimermax ?? $defaultfreeze));
-        $watermark  = isset($data->watermark) ? ((int) $data->watermark ? 1 : 0) : $defaultwatermark;
-        $rawlang    = isset($data->lang) ? (string) $data->lang : null;
-        $lang       = \local_examguard\lang_helper::resolve_lang($rawlang);
+        $enabled       = !empty($data->enabled) ? 1 : 0;
+        $penalty       = max(1, (int) ($data->penaltyseconds ?? $defaultpenalty));
+        $maxpenalty    = max($penalty, (int) ($data->maxpenaltyseconds ?? $defaultmaxpenalty));
+        $freeze        = max(0, (int) ($data->freezetimermax ?? $defaultfreeze));
+        $watermark     = isset($data->watermark) ? ((int) $data->watermark ? 1 : 0) : $defaultwatermark;
+        $rawlang       = isset($data->lang) ? (string) $data->lang : null;
+        $lang          = \local_examguard\lang_helper::resolve_lang($rawlang);
+        $tokenenabled  = isset($data->tokenenabled) ? ((int) $data->tokenenabled ? 1 : 0) : $defaulttokenenabled;
+        $tokeninterval = max(
+            \local_examguard\penalty_manager::MIN_TOKENINTERVAL,
+            (int) ($data->tokeninterval ?? $defaulttokeninterval)
+        );
 
         $config = (object) [
             'enabled'           => $enabled,
@@ -97,6 +110,8 @@ class restore_local_examguard_plugin extends restore_local_plugin {
             'freezetimermax'    => $freeze,
             'watermark'         => $watermark,
             'lang'              => $lang,
+            'tokenenabled'      => $tokenenabled,
+            'tokeninterval'     => $tokeninterval,
         ];
 
         $quizid = method_exists($this->task, 'get_activityid') ? (int) $this->task->get_activityid() : 0;
@@ -141,6 +156,8 @@ class restore_local_examguard_plugin extends restore_local_plugin {
         global $DB;
 
         $now = time();
+        // Always generate an independent random token secret on restore/duplicate.
+        $freshsecret = \local_examguard\penalty_manager::generate_token_secret();
         $existing = $DB->get_record('local_examguard_quiz', ['quizid' => $quizid]);
         if ($existing) {
             $existing->enabled           = $config->enabled;
@@ -149,6 +166,9 @@ class restore_local_examguard_plugin extends restore_local_plugin {
             $existing->freezetimermax    = $config->freezetimermax;
             $existing->watermark         = $config->watermark;
             $existing->lang              = $config->lang;
+            $existing->tokenenabled      = $config->tokenenabled;
+            $existing->tokeninterval     = $config->tokeninterval;
+            $existing->tokensecret       = $freshsecret;
             $existing->timemodified      = $now;
             $DB->update_record('local_examguard_quiz', $existing);
         } else {
@@ -160,6 +180,9 @@ class restore_local_examguard_plugin extends restore_local_plugin {
                 'freezetimermax'    => $config->freezetimermax,
                 'watermark'         => $config->watermark,
                 'lang'              => $config->lang,
+                'tokenenabled'      => $config->tokenenabled,
+                'tokeninterval'     => $config->tokeninterval,
+                'tokensecret'       => $freshsecret,
                 'timecreated'       => $now,
                 'timemodified'      => $now,
             ]);

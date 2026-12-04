@@ -51,4 +51,61 @@ class observer {
 
         $DB->delete_records('local_examguard_quiz', ['quizid' => $quizid]);
     }
+
+    /**
+     * Lock any active ExamGuard-monitored student attempt when a student logs out mid-exam.
+     *
+     * Closes direct /login/logout.php?sesskey=... bypasses where Moodle terminates the session
+     * without rendering an HTML page (so before_http_headers is not invoked).
+     *
+     * @param \core\event\user_loggedout $event user logged out event.
+     */
+    public static function user_loggedout(\core\event\user_loggedout $event): void {
+        global $DB;
+
+        $userid = (int) $event->userid;
+        if ($userid <= 0 || is_siteadmin($userid)) {
+            return;
+        }
+        if (!penalty_manager::setting_bool('enabled', true)) {
+            return;
+        }
+
+        $sql = "SELECT qa.*
+                  FROM {quiz_attempts} qa
+                  JOIN {local_examguard_quiz} eq ON eq.quizid = qa.quiz AND eq.enabled = 1
+                 WHERE qa.userid = :userid
+                   AND qa.state = :state
+                   AND qa.preview = 0";
+        $attempts = $DB->get_records_sql($sql, [
+            'userid' => $userid,
+            'state'  => 'inprogress',
+        ]);
+        if (empty($attempts)) {
+            return;
+        }
+
+        foreach ($attempts as $attempt) {
+            try {
+                $quiz = $DB->get_record('quiz', ['id' => $attempt->quiz]);
+                if (!$quiz) {
+                    continue;
+                }
+                $cm = get_coursemodule_from_instance('quiz', $quiz->id, $quiz->course, false, IGNORE_MISSING);
+                if (!$cm) {
+                    continue;
+                }
+                $context = \context_module::instance($cm->id);
+                if (has_capability('mod/quiz:preview', $context, $userid)) {
+                    continue;
+                }
+                if (hook_listener::is_attempt_expired($attempt, $quiz, (int) $cm->id)) {
+                    continue;
+                }
+                penalty_manager::record_attempt_leave($attempt, $quiz, $cm, $userid, '/login/logout.php');
+            } catch (\Throwable $e) {
+                debugging('local_examguard: user_loggedout lock failed: ' . $e->getMessage(), DEBUG_DEVELOPER);
+            }
+        }
+    }
 }

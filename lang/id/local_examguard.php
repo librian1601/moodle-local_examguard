@@ -52,6 +52,10 @@ $string['freezetimermax'] = 'Batas total detik pembekuan per attempt';
 $string['freezetimermax_desc'] = 'Batas maksimal tambahan waktu ujian yang boleh dikumpulkan siswa dari hukuman dalam satu attempt. Isi 0 untuk tanpa batas. Mencegah penyalahgunaan dengan sengaja meninggalkan halaman berulang kali.';
 $string['headlock'] = 'Sembunyikan isi kuis sebelum JavaScript dimuat';
 $string['headlock_desc'] = 'Pada halaman pengerjaan yang masih dalam hukuman, isi kuis disembunyikan sejak render pertama agar soal tidak sempat terlihat saat halaman dimuat ulang. Ada pengaman 10 detik yang menampilkan kembali halaman bila JavaScript gagal dimuat.';
+$string['tokenenabled'] = 'Wajibkan Token Masuk Ulang saat keluar halaman ujian';
+$string['tokenenabled_desc'] = 'Pengaturan bawaan kuis. Bila aktif, siswa yang meninggalkan halaman ujian aktif (melalui tombol Back, URL bar, breadcrumb, logout, atau menutup tab lalu masuk lagi) akan dikunci di gerbang Token Masuk Ulang hingga memasukkan token pengawas aktif atau dibuka oleh pengawas.';
+$string['tokeninterval'] = 'Interval rotasi Token Masuk Ulang (detik)';
+$string['tokeninterval_desc'] = 'Masa berlaku bawaan tiap Token Masuk Ulang dalam detik (minimal 60, bawaan 300 = 5 menit). Deterministik lintas server load-balancer tanpa memerlukan cron.';
 
 // Settings: DOM poisoning.
 $string['settingsheading_dom'] = 'Racun asisten AI dan penyalin DOM';
@@ -124,6 +128,8 @@ $string['eventtype_overlayremoved'] = 'Layar hukuman dimodifikasi';
 $string['eventtype_devtools'] = 'Pintasan developer tools';
 $string['eventtype_manualunlock'] = 'Dibuka manual';
 $string['eventtype_manualreset'] = 'Penalti di-reset oleh pengawas';
+$string['eventtype_attemptleave'] = 'Keluar halaman ujian (diblokir)';
+$string['eventtype_tokenunlock'] = 'Dibuka dengan Token Masuk Ulang';
 $string['eventtype_unknown'] = 'Lainnya';
 
 // JavaScript strings (disuntikkan sebagai JSON ke halaman pengerjaan).
@@ -172,6 +178,12 @@ $string['quiz_lang']                = 'Bahasa tampilan';
 $string['quiz_lang_desc']           = 'Bahasa yang digunakan untuk layar putih, countdown, peringatan dan pesan keamanan pada kuis ini. Pilih Bahasa Indonesia, English, atau ikuti bahasa Moodle.';
 $string['quiz_lang_help']           = 'Bahasa yang digunakan untuk layar putih, countdown, peringatan dan pesan keamanan pada kuis ini. Pilih Bahasa Indonesia, English, atau ikuti bahasa Moodle.';
 $string['quiz_lang_auto']           = 'Ikuti bahasa Moodle';
+$string['quiz_tokenenabled']        = 'Wajibkan Token Masuk Ulang saat keluar halaman';
+$string['quiz_tokenenabled_desc']   = 'Mengunci attempt di gerbang Token Masuk Ulang setiap kali siswa meninggalkan halaman ujian aktif.';
+$string['quiz_tokenenabled_help']   = 'Bila diaktifkan, jika siswa meninggalkan halaman ujian aktif (misalnya kembali ke kursus, mengetik URL lain, menutup tab, atau logout), pelanggaran dicatat dan siswa wajib memasukkan Token Masuk Ulang dari pengawas (atau dibuka pengawas) untuk melanjutkan.';
+$string['quiz_tokeninterval']       = 'Interval rotasi Token Masuk Ulang (detik)';
+$string['quiz_tokeninterval_desc']  = 'Seberapa sering Token Masuk Ulang berganti otomatis dalam detik (minimal 60, bawaan 300 = 5 menit).';
+$string['quiz_tokeninterval_help']  = 'Durasi dalam detik sebelum Token Masuk Ulang 6 karakter berganti otomatis. Minimal 60 detik; bawaan 300 detik (5 menit).';
 $string['domswap_placeholder']      = '[Akses Soal Ditutup Sementara oleh Sistem Keamanan Ujian - Kembalikan Fokus ke Layar Ujian]';
 $string['duplicatetab_title']       = 'Ujian Sedang Dibuka di Tab Lain';
 $string['duplicatetab_desc']        = 'Anda sudah membuka ujian ini di tab lain. Silakan kembali ke tab ujian yang sedang berjalan, atau tutup tab tersebut lalu klik tombol di bawah untuk melanjutkan di sini.';
@@ -186,7 +198,33 @@ $string['activelocks_search_placeholder'] = 'Cari nama siswa, username, email at
 $string['activelocks_search_btn']         = 'Cari';
 $string['activelocks_refresh']            = 'Muat Ulang';
 $string['th_remaining']                   = 'Sisa waktu penalti';
+$string['th_lockstatus']                  = 'Status kunci / Sisa waktu';
 $string['th_totalviolations']             = 'Total pelanggaran';
+$string['activelocks_status_token']       = 'Menunggu Token (Keluar Halaman)';
+$string['activelocks_status_penalty']     = 'Layar Penalti ({$a})';
+
+// Token Masuk Ulang rotasi (gerbang siswa & dasbor pengawas).
+$string['tokengate_title']                = 'Akses Ujian Dikunci — Masukkan Token Pengawas';
+$string['tokengate_desc']                 = 'Sistem mendeteksi Anda meninggalkan halaman ujian aktif. Pelanggaran telah dicatat oleh server. Silakan minta Token Masuk Ulang 6 karakter (berubah otomatis tiap beberapa menit) kepada Pengawas Ruang untuk melanjutkan ujian.';
+$string['tokengate_student']              = 'Peserta: {$a->fullname} ({$a->username})';
+$string['tokengate_violations']           = 'Total pelanggaran tercatat pada attempt ini: {$a}';
+$string['tokengate_label']                = 'Token Masuk Ulang (6 karakter)';
+$string['tokengate_placeholder']          = 'misal A7K9P2';
+$string['tokengate_submit']               = 'Buka Ujian';
+$string['tokengate_empty']                = 'Silakan masukkan kode Token Masuk Ulang 6 karakter dari pengawas.';
+$string['tokengate_invalid']              = 'Token Masuk Ulang tidak valid atau sudah kedaluwarsa. Minta token aktif terbaru kepada pengawas.';
+$string['tokengate_ratelimited']          = 'Terlalu banyak percobaan token salah. Tunggu {$a} detik sebelum mencoba lagi.';
+$string['tokengate_autounlock_hint']      = 'Jika pengawas menekan tombol Reset Penalty / Buka Kunci di dasbor pengawas, halaman ini akan otomatis mengembalikan Anda ke ujian.';
+$string['proctortoken_heading']           = 'Token Masuk Ulang (Re-entry Token)';
+$string['proctortoken_subtitle']          = 'Berikan kode ini hanya kepada peserta terverifikasi yang terkunci karena keluar halaman ujian.';
+$string['proctortoken_countdown']         = 'Berganti otomatis dalam {$a}';
+$string['proctortoken_interval_badge']    = 'Tiap {$a}';
+$string['proctortoken_copy']              = 'Salin';
+$string['proctortoken_copied']            = 'Tersalin!';
+$string['proctortoken_rotate_btn']        = 'Acak Token Sekarang';
+$string['proctortoken_rotate_confirm']    = 'Buat Token Masuk Ulang baru sekarang? Token yang sedang tampil akan langsung hangus.';
+$string['proctortoken_rotate_done']       = 'Token Masuk Ulang berhasil diacak ulang. Token lama sudah tidak berlaku.';
+$string['proctortoken_refresh_error']     = 'Gagal memuat token terbaru otomatis. Muat ulang halaman untuk melihat kode aktif.';
 $string['resetpenalty']                   = 'Reset Penalty';
 $string['resetpenalty_confirm']           = 'Reset penalti aktif untuk {$a}? Jumlah pelanggaran dan riwayat audit tetap disimpan.';
 $string['resetpenalty_done']              = 'Penalti untuk {$a} berhasil di-reset. Riwayat pelanggaran tetap terjaga.';
@@ -251,5 +289,7 @@ $string['privacy:metadata:local_examguard_penalty:penaltyuntil'] = 'Timestamp sa
 $string['privacy:metadata:local_examguard_penalty:frozenseconds'] = 'Total waktu kuis yang dibekukan karena hukuman.';
 $string['privacy:metadata:local_examguard_penalty:firstpenalty'] = 'Timestamp hukuman pertama yang tercatat pada attempt ini.';
 $string['privacy:metadata:local_examguard_penalty:lastpenalty'] = 'Timestamp hukuman terbaru yang tercatat pada attempt ini.';
+$string['privacy:metadata:local_examguard_penalty:tokenlocked'] = 'Apakah attempt sedang terkunci menunggu Token Masuk Ulang dari pengawas.';
+$string['privacy:metadata:local_examguard_penalty:tokenlocktime'] = 'Timestamp saat attempt dikunci menunggu Token Masuk Ulang.';
 $string['privacy:path:logs'] = 'Pelanggaran ExamGuard';
 $string['privacy:path:penalty'] = 'State hukuman ExamGuard';

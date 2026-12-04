@@ -57,6 +57,8 @@ class backup_local_examguard_plugin extends backup_local_plugin {
             'freezetimermax',
             'watermark',
             'lang',
+            'tokenenabled',
+            'tokeninterval',
         ]);
         $pluginwrapper->add_child($examguardquiz);
 

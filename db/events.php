@@ -29,4 +29,8 @@ $observers = [
         'eventname' => '\core\event\course_module_deleted',
         'callback' => '\local_examguard\observer::course_module_deleted',
     ],
+    [
+        'eventname' => '\core\event\user_loggedout',
+        'callback' => '\local_examguard\observer::user_loggedout',
+    ],
 ];

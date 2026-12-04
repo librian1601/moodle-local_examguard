@@ -57,6 +57,12 @@ class penalty_manager {
     /** @var string Event type: a teacher/proctor reset an active penalty while keeping audit history. */
     const EVENT_MANUALRESET = 'manualreset';
 
+    /** @var string Event type: student left the active exam page (caught by server-side escape guard). */
+    const EVENT_ATTEMPTLEAVE = 'attemptleave';
+
+    /** @var string Event type: student unlocked a token-locked attempt with a valid rotating Re-entry Token. */
+    const EVENT_TOKENUNLOCK = 'tokenunlock';
+
     /** @var int Default penalty duration in seconds. */
     const DEFAULT_PENALTYSECONDS = 120;
 
@@ -71,6 +77,21 @@ class penalty_manager {
 
     /** @var int Default log retention in days. */
     const DEFAULT_RETENTIONDAYS = 90;
+
+    /** @var int Default rotating Re-entry Token interval in seconds (5 minutes). */
+    const DEFAULT_TOKENINTERVAL = 300;
+
+    /** @var int Minimum allowed Re-entry Token rotation interval in seconds. */
+    const MIN_TOKENINTERVAL = 60;
+
+    /** @var string Safe uppercase alphanumeric alphabet without ambiguous characters (0, 1, I, L, O). */
+    const TOKEN_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+
+    /** @var int Number of characters in each generated Re-entry Token. */
+    const TOKEN_LENGTH = 6;
+
+    /** @var int Grace window in seconds at the start of a new bucket accepting the previous bucket's token. */
+    const TOKEN_GRACE_SECONDS = 20;
 
     /**
      * Read an integer setting with a default that also works before the settings page was saved.
@@ -276,6 +297,8 @@ class penalty_manager {
             self::EVENT_DEVTOOLS,
             self::EVENT_MANUALUNLOCK,
             self::EVENT_MANUALRESET,
+            self::EVENT_ATTEMPTLEAVE,
+            self::EVENT_TOKENUNLOCK,
         ];
 
         return in_array($eventtype, $allowed, true) ? $eventtype : self::EVENT_TABSWITCH;
@@ -452,6 +475,8 @@ class penalty_manager {
                         'frozenseconds' => $frozenseconds,
                         'firstpenalty' => $now,
                         'lastpenalty' => $now,
+                        'tokenlocked' => 0,
+                        'tokenlocktime' => 0,
                         'timecreated' => $now,
                         'timemodified' => $now,
                     ];
@@ -608,6 +633,503 @@ class penalty_manager {
     }
 
     /**
+     * Generate a cryptographically secure random hex secret for a quiz's rotating Re-entry Token.
+     *
+     * @return string 32-character lowercase hex secret.
+     */
+    public static function generate_token_secret(): string {
+        return bin2hex(random_bytes(16));
+    }
+
+    /**
+     * Acquire a cluster-safe distributed lock for per-quiz token secret initialisation or rotation.
+     *
+     * @param int $quizid quiz id.
+     * @param int $timeout lock timeout in seconds.
+     * @return \core\lock\lock
+     */
+    protected static function acquire_quiz_secret_lock(int $quizid, int $timeout = 5): \core\lock\lock {
+        $lockfactory = \core\lock\lock_config::get_lock_factory('local_examguard');
+        $lock = $lockfactory->get_lock('quiz_secret_' . $quizid, $timeout);
+        if (!$lock) {
+            throw new \moodle_exception('errorunknown', 'local_examguard');
+        }
+        return $lock;
+    }
+
+    /**
+     * Ensure the quiz's local_examguard_quiz row has a non-empty tokensecret and return it.
+     *
+     * Uses a distributed lock on first initialisation so multiple load-balanced nodes
+     * always converge on the exact same secret.
+     *
+     * @param int $quizid quiz id.
+     * @return string secret string, or empty string if no quiz config row exists.
+     */
+    public static function ensure_quiz_token_secret(int $quizid): string {
+        global $DB;
+
+        if ($quizid <= 0) {
+            return '';
+        }
+
+        $cfg = $DB->get_record('local_examguard_quiz', ['quizid' => $quizid]);
+        if (!$cfg) {
+            return '';
+        }
+        if (!empty($cfg->tokensecret)) {
+            return (string) $cfg->tokensecret;
+        }
+
+        $lock = self::acquire_quiz_secret_lock($quizid, 5);
+        try {
+            $cfg = $DB->get_record('local_examguard_quiz', ['quizid' => $quizid]);
+            if (!$cfg) {
+                return '';
+            }
+            if (!empty($cfg->tokensecret)) {
+                return (string) $cfg->tokensecret;
+            }
+            $cfg->tokensecret = self::generate_token_secret();
+            $cfg->timemodified = time();
+            $DB->update_record('local_examguard_quiz', $cfg);
+            return (string) $cfg->tokensecret;
+        } finally {
+            $lock->release();
+        }
+    }
+
+    /**
+     * Immediately rotate a quiz's tokensecret in the database so all prior tokens become invalid across all LB nodes.
+     *
+     * @param int $quizid quiz id.
+     * @return string newly generated secret, or empty string if no quiz config row exists.
+     */
+    public static function rotate_quiz_token_secret(int $quizid): string {
+        global $DB;
+
+        if ($quizid <= 0) {
+            return '';
+        }
+
+        $lock = self::acquire_quiz_secret_lock($quizid, 5);
+        try {
+            $cfg = $DB->get_record('local_examguard_quiz', ['quizid' => $quizid]);
+            if (!$cfg) {
+                return '';
+            }
+            $cfg->tokensecret = self::generate_token_secret();
+            $cfg->timemodified = time();
+            $DB->update_record('local_examguard_quiz', $cfg);
+            return (string) $cfg->tokensecret;
+        } finally {
+            $lock->release();
+        }
+    }
+
+    /**
+     * Compute a deterministic 6-character Re-entry Token for a specific quiz, secret, and time bucket.
+     *
+     * Uses HMAC-SHA256 mapped onto TOKEN_ALPHABET (no ambiguous 0/1/I/L/O characters),
+     * ensuring identical tokens across all load-balanced nodes without any cron job.
+     *
+     * @param int $quizid quiz id.
+     * @param string $secret per-quiz token secret.
+     * @param int $bucket floor(now / interval).
+     * @return string 6-character uppercase token.
+     */
+    public static function compute_token_for_bucket(int $quizid, string $secret, int $bucket): string {
+        $hmac = hash_hmac('sha256', $quizid . ':' . $bucket, $secret, true);
+        $alphabet = self::TOKEN_ALPHABET;
+        $alphalen = strlen($alphabet);
+        $code = '';
+
+        for ($i = 0; $i < self::TOKEN_LENGTH; $i++) {
+            $offset = $i * 2;
+            $val = (ord($hmac[$offset]) << 8) | ord($hmac[$offset + 1]);
+            $code .= $alphabet[$val % $alphalen];
+        }
+
+        return $code;
+    }
+
+    /**
+     * Return the currently active rotating Re-entry Token metadata for a quiz.
+     *
+     * @param int $quizid quiz id.
+     * @param int|null $now optional server timestamp override (defaults to time()).
+     * @return array{code:string,interval:int,bucket:int,expiresat:int,remaining:int,servernow:int}
+     */
+    public static function get_active_quiz_token(int $quizid, ?int $now = null): array {
+        global $DB;
+
+        $now = $now ?? time();
+        $cfg = $DB->get_record('local_examguard_quiz', ['quizid' => $quizid]);
+        $defaultinterval = max(
+            self::MIN_TOKENINTERVAL,
+            self::setting_int('tokeninterval', self::DEFAULT_TOKENINTERVAL)
+        );
+        $interval = ($cfg && isset($cfg->tokeninterval) && (int) $cfg->tokeninterval >= self::MIN_TOKENINTERVAL)
+            ? (int) $cfg->tokeninterval
+            : $defaultinterval;
+
+        $secret = self::ensure_quiz_token_secret($quizid);
+        $bucket = intdiv($now, $interval);
+        $expiresat = ($bucket + 1) * $interval;
+        $remaining = max(1, $expiresat - $now);
+        $code = ($secret !== '') ? self::compute_token_for_bucket($quizid, $secret, $bucket) : '';
+
+        return [
+            'code'      => $code,
+            'interval'  => $interval,
+            'bucket'    => $bucket,
+            'expiresat' => $expiresat,
+            'remaining' => $remaining,
+            'servernow' => $now,
+        ];
+    }
+
+    /**
+     * Verify a student-submitted Re-entry Token against the quiz's active bucket (and 20s boundary grace).
+     *
+     * Accepts the previous bucket ONLY during the first TOKEN_GRACE_SECONDS (20s) of a new bucket
+     * so students finishing typing right at the rotation boundary are not rejected. Because manual
+     * rotation replaces tokensecret, manually rotated tokens become invalid immediately even within
+     * those 20 seconds.
+     *
+     * @param int $quizid quiz id.
+     * @param string $inputcode raw user input.
+     * @param int|null $now optional server timestamp override (defaults to time()).
+     * @return bool true if the token is valid.
+     */
+    public static function verify_quiz_token(int $quizid, string $inputcode, ?int $now = null): bool {
+        global $DB;
+
+        $normalised = strtoupper((string) preg_replace('/[^A-Z0-9]/i', '', $inputcode));
+        if (strlen($normalised) !== self::TOKEN_LENGTH) {
+            return false;
+        }
+
+        $cfg = $DB->get_record('local_examguard_quiz', ['quizid' => $quizid]);
+        if (!$cfg || !(int) $cfg->enabled) {
+            return false;
+        }
+
+        $secret = self::ensure_quiz_token_secret($quizid);
+        if ($secret === '') {
+            return false;
+        }
+
+        $now = $now ?? time();
+        $defaultinterval = max(
+            self::MIN_TOKENINTERVAL,
+            self::setting_int('tokeninterval', self::DEFAULT_TOKENINTERVAL)
+        );
+        $interval = (isset($cfg->tokeninterval) && (int) $cfg->tokeninterval >= self::MIN_TOKENINTERVAL)
+            ? (int) $cfg->tokeninterval
+            : $defaultinterval;
+
+        $bucket = intdiv($now, $interval);
+        $currentcode = self::compute_token_for_bucket($quizid, $secret, $bucket);
+        if (hash_equals($currentcode, $normalised)) {
+            return true;
+        }
+
+        if (($now % $interval) < self::TOKEN_GRACE_SECONDS && $bucket > 0) {
+            $prevcode = self::compute_token_for_bucket($quizid, $secret, $bucket - 1);
+            if (hash_equals($prevcode, $normalised)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Record a server-side escape violation when a student leaves an active ExamGuard quiz page.
+     *
+     * Wrapped in a per-attempt distributed lock and delegated transaction (AUD-01).
+     * Anti-snowball: if the attempt is already tokenlocked = 1, returns immediately without
+     * incrementing violationcount or writing duplicate log rows.
+     *
+     * @param \stdClass $attempt quiz_attempts row.
+     * @param \stdClass $quiz quiz row.
+     * @param \stdClass $cm course module record.
+     * @param int $userid student user id.
+     * @param string $escapedto normalised destination path the student navigated to.
+     * @param array $requestdiag optional HTTP request diagnostics (script, req_uri, method, sec_fetch_*).
+     * @return array result metadata (recorded, already_locked, tokenlocked, tokenenabled, violationcount, penaltyuntil).
+     */
+    public static function record_attempt_leave(\stdClass $attempt, \stdClass $quiz, \stdClass $cm,
+            int $userid, string $escapedto, array $requestdiag = []): array {
+        global $DB;
+
+        if (!self::setting_bool('enabled', true)) {
+            return [
+                'recorded'       => false,
+                'already_locked' => false,
+                'tokenlocked'    => false,
+                'tokenenabled'   => false,
+                'violationcount' => 0,
+                'penaltyuntil'   => 0,
+            ];
+        }
+
+        $quizcfg = self::get_quiz_config((int) $quiz->id);
+        if ($quizcfg === null) {
+            return [
+                'recorded'       => false,
+                'already_locked' => false,
+                'tokenlocked'    => false,
+                'tokenenabled'   => false,
+                'violationcount' => 0,
+                'penaltyuntil'   => 0,
+            ];
+        }
+
+        $attemptid = (int) $attempt->id;
+        $tokenenabled = !isset($quizcfg->tokenenabled) || ((int) $quizcfg->tokenenabled === 1);
+
+        // Ensure the quiz has a token secret before acquiring the attempt lock to avoid nested locks.
+        if ($tokenenabled) {
+            self::ensure_quiz_token_secret((int) $quiz->id);
+        }
+
+        $cleanpath = \core_text::substr(clean_param($escapedto, PARAM_RAW_TRIMMED), 0, 255);
+
+        $lock = self::acquire_attempt_lock($attemptid, $userid, 5);
+        try {
+            $transaction = $DB->start_delegated_transaction();
+            try {
+                $now = time();
+                $attemptstate = $DB->get_field('quiz_attempts', 'state', ['id' => $attemptid]);
+                if ($attemptstate === false || (string) $attemptstate !== 'inprogress') {
+                    $transaction->allow_commit();
+                    return [
+                        'recorded'       => false,
+                        'already_locked' => false,
+                        'tokenlocked'    => false,
+                        'tokenenabled'   => $tokenenabled,
+                        'violationcount' => 0,
+                        'penaltyuntil'   => 0,
+                    ];
+                }
+
+                $state = self::get_state($attemptid, $userid);
+
+                // Anti-snowball: if already locked awaiting a Re-entry Token, never increment or spam logs.
+                if ($state && (int) $state->tokenlocked === 1) {
+                    $transaction->allow_commit();
+                    return [
+                        'recorded'       => false,
+                        'already_locked' => true,
+                        'tokenlocked'    => true,
+                        'tokenenabled'   => $tokenenabled,
+                        'violationcount' => (int) $state->violationcount,
+                        'penaltyuntil'   => (int) $state->penaltyuntil,
+                    ];
+                }
+
+                // Fallback mode without token: honour lock-pause if white-screen penalty is already active.
+                if (!$tokenenabled && $state && (int) $state->penaltyuntil > $now) {
+                    $transaction->allow_commit();
+                    return [
+                        'recorded'       => false,
+                        'already_locked' => true,
+                        'tokenlocked'    => false,
+                        'tokenenabled'   => false,
+                        'violationcount' => (int) $state->violationcount,
+                        'penaltyuntil'   => (int) $state->penaltyuntil,
+                    ];
+                }
+
+                $newcount = ($state ? (int) $state->violationcount : 0) + 1;
+                $frozenseconds = $state ? (int) $state->frozenseconds : 0;
+                $penaltyuntil = $state ? (int) $state->penaltyuntil : 0;
+                $newtokenlocked = 0;
+                $newtokenlocktime = 0;
+                $diag = !empty($requestdiag) ? $requestdiag : hook_listener::collect_request_diagnostics();
+                $extra = [
+                    'escaped_to'     => $cleanpath,
+                    'tokenlocked'    => 0,
+                    'script'         => (string) ($diag['script'] ?? ''),
+                    'req_uri'        => (string) ($diag['req_uri'] ?? ''),
+                    'method'         => (string) ($diag['method'] ?? ''),
+                    'sec_fetch_dest' => (string) ($diag['sec_fetch_dest'] ?? ''),
+                    'sec_fetch_mode' => (string) ($diag['sec_fetch_mode'] ?? ''),
+                    'sec_purpose'    => (string) ($diag['sec_purpose'] ?? ''),
+                ];
+
+                if ($tokenenabled) {
+                    // Token gate mode: lock behind Re-entry Token without adding extra white-screen duration
+                    // (preserving any existing penaltyuntil if one was already active).
+                    $newtokenlocked = 1;
+                    $newtokenlocktime = $now;
+                    $extra['tokenlocked'] = 1;
+                } else {
+                    // Fallback mode when per-quiz tokenenabled == 0: apply standard white-screen penalty.
+                    $penaltyseconds = max(1, (int) $quizcfg->penaltyseconds);
+                    $maxpenalty = max(
+                        $penaltyseconds,
+                        (int) ($quizcfg->maxpenaltyseconds ?? self::setting_int('maxpenaltyseconds', self::DEFAULT_MAXPENALTYSECONDS))
+                    );
+                    $baseuntil = max($now, $penaltyuntil);
+                    $rawnewuntil = $baseuntil + $penaltyseconds;
+                    $maxuntil = $now + $maxpenalty;
+                    $penaltyuntil = min($rawnewuntil, $maxuntil);
+                    $actualadded = max(0, $penaltyuntil - $baseuntil);
+
+                    $granted = 0;
+                    $maxfrozen = (int) $quizcfg->freezetimermax;
+                    if ($actualadded > 0 && !empty($quiz->timelimit) && self::setting_bool('freezetimer', true)) {
+                        $room = ($maxfrozen > 0) ? max(0, $maxfrozen - $frozenseconds) : $actualadded;
+                        $granted = (int) min($actualadded, $room);
+                        $frozenseconds += $granted;
+                    }
+                    if ($granted > 0) {
+                        $DB->execute("UPDATE {quiz_attempts}
+                                         SET timestart = timestart + :grant
+                                       WHERE id = :attemptid AND state = :attemptstate",
+                            ['grant' => $granted, 'attemptid' => $attemptid, 'attemptstate' => 'inprogress']);
+                    }
+                    $extra['actual_added'] = $actualadded;
+                    $extra['frozen_granted'] = $granted;
+                }
+
+                if ($state) {
+                    $state->violationcount = $newcount;
+                    $state->penaltyuntil = $penaltyuntil;
+                    $state->frozenseconds = $frozenseconds;
+                    $state->tokenlocked = $newtokenlocked;
+                    $state->tokenlocktime = $newtokenlocktime;
+                    $state->lastpenalty = $now;
+                    $state->timemodified = $now;
+                    $DB->update_record('local_examguard_penalty', $state);
+                } else {
+                    $state = (object) [
+                        'userid'         => $userid,
+                        'courseid'       => (int) $quiz->course,
+                        'cmid'           => (int) $cm->id,
+                        'quizid'         => (int) $quiz->id,
+                        'attemptid'      => $attemptid,
+                        'violationcount' => $newcount,
+                        'penaltyuntil'   => $penaltyuntil,
+                        'frozenseconds'  => $frozenseconds,
+                        'firstpenalty'   => $now,
+                        'lastpenalty'    => $now,
+                        'tokenlocked'    => $newtokenlocked,
+                        'tokenlocktime'  => $newtokenlocktime,
+                        'timecreated'    => $now,
+                        'timemodified'   => $now,
+                    ];
+                    $state->id = $DB->insert_record('local_examguard_penalty', $state);
+                }
+
+                self::insert_log(
+                    $attempt,
+                    $quiz,
+                    (int) $cm->id,
+                    self::EVENT_ATTEMPTLEAVE,
+                    $newcount,
+                    $penaltyuntil,
+                    self::clean_extra($extra),
+                    $now
+                );
+
+                $transaction->allow_commit();
+                return [
+                    'recorded'       => true,
+                    'already_locked' => false,
+                    'tokenlocked'    => (bool) $newtokenlocked,
+                    'tokenenabled'   => $tokenenabled,
+                    'violationcount' => $newcount,
+                    'penaltyuntil'   => $penaltyuntil,
+                ];
+            } catch (\Throwable $e) {
+                $transaction->rollback($e);
+            }
+        } finally {
+            $lock->release();
+        }
+    }
+
+    /**
+     * Unlock a token-locked attempt after verifying the rotating Re-entry Token.
+     *
+     * Logs an audit row with eventtype = 'tokenunlock' without incrementing violationcount.
+     *
+     * @param int $attemptid quiz attempt id.
+     * @param int $userid student user id.
+     * @param string $inputcode user-entered Re-entry Token.
+     * @param int|null $now optional server timestamp override (defaults to time()).
+     * @return array{unlocked:bool,reason:string,already_unlocked?:bool}
+     */
+    public static function unlock_attempt_with_token(int $attemptid, int $userid, string $inputcode,
+            ?int $now = null): array {
+        global $DB;
+
+        if ($attemptid <= 0 || $userid <= 0) {
+            return ['unlocked' => false, 'reason' => 'invalidattempt'];
+        }
+
+        $attempt = $DB->get_record('quiz_attempts', ['id' => $attemptid]);
+        if (!$attempt || (int) $attempt->userid !== $userid || (string) $attempt->state !== 'inprogress') {
+            return ['unlocked' => false, 'reason' => 'invalidattempt'];
+        }
+
+        if (!self::verify_quiz_token((int) $attempt->quiz, $inputcode, $now)) {
+            return ['unlocked' => false, 'reason' => 'invalidtoken'];
+        }
+
+        $quiz = $DB->get_record('quiz', ['id' => $attempt->quiz]);
+        if (!$quiz) {
+            return ['unlocked' => false, 'reason' => 'invalidattempt'];
+        }
+
+        $lock = self::acquire_attempt_lock($attemptid, $userid, 5);
+        try {
+            $transaction = $DB->start_delegated_transaction();
+            try {
+                $ts = $now ?? time();
+                $state = self::get_state($attemptid, $userid);
+                if (!$state || (int) $state->tokenlocked !== 1) {
+                    $transaction->allow_commit();
+                    return ['unlocked' => true, 'reason' => 'ok', 'already_unlocked' => true];
+                }
+
+                $state->tokenlocked = 0;
+                $state->tokenlocktime = 0;
+                $state->timemodified = $ts;
+                $DB->update_record('local_examguard_penalty', $state);
+
+                $cmid = !empty($state->cmid) ? (int) $state->cmid : 0;
+                if ($cmid <= 0) {
+                    $cm = get_coursemodule_from_instance('quiz', $quiz->id, $quiz->course, false, IGNORE_MISSING);
+                    $cmid = $cm ? (int) $cm->id : 0;
+                }
+
+                self::insert_log(
+                    $attempt,
+                    $quiz,
+                    $cmid,
+                    self::EVENT_TOKENUNLOCK,
+                    (int) $state->violationcount,
+                    (int) $state->penaltyuntil,
+                    ['action' => 'tokenunlock'],
+                    $ts
+                );
+
+                $transaction->allow_commit();
+                return ['unlocked' => true, 'reason' => 'ok', 'already_unlocked' => false];
+            } catch (\Throwable $e) {
+                $transaction->rollback($e);
+            }
+        } finally {
+            $lock->release();
+        }
+    }
+
+    /**
      * Fetch all currently locked attempts (penaltyuntil > time()) with user and quiz info.
      *
      * Supports filtering by courseid, quizid and case-insensitive search against
@@ -622,7 +1144,7 @@ class penalty_manager {
         global $DB;
 
         $now = time();
-        $where = 'p.penaltyuntil > :now';
+        $where = '(p.penaltyuntil > :now OR p.tokenlocked = 1)';
         $params = ['now' => $now];
 
         if ($courseid > 0) {
@@ -650,6 +1172,7 @@ class penalty_manager {
 
         $sql = "SELECT p.id, p.attemptid, p.userid, p.courseid, p.cmid, p.quizid,
                        p.violationcount, p.penaltyuntil, p.frozenseconds, p.lastpenalty,
+                       p.tokenlocked, p.tokenlocktime,
                        u.firstname, u.lastname, u.firstnamephonetic, u.lastnamephonetic,
                        u.middlename, u.alternatename, u.username, u.email, u.idnumber,
                        q.name AS quizname, c.fullname AS coursename
@@ -658,12 +1181,14 @@ class penalty_manager {
                   JOIN {quiz} q ON q.id = p.quizid
                   JOIN {course} c ON c.id = p.courseid
                  WHERE $where
-              ORDER BY p.penaltyuntil DESC, u.lastname ASC, u.firstname ASC";
+              ORDER BY p.tokenlocked DESC, p.penaltyuntil DESC, p.tokenlocktime DESC, u.lastname ASC, u.firstname ASC";
 
         $records = $DB->get_records_sql($sql, $params);
         $result = [];
         foreach ($records as $record) {
             $record->remaining = max(0, (int) $record->penaltyuntil - $now);
+            $record->tokenlocked = (int) ($record->tokenlocked ?? 0);
+            $record->tokenlocktime = (int) ($record->tokenlocktime ?? 0);
             $result[] = $record;
         }
 
@@ -671,7 +1196,8 @@ class penalty_manager {
     }
 
     /**
-     * Count all currently locked attempts matching the optional courseid/quizid filter.
+     * Count all currently locked attempts (white-screen penalty OR awaiting Re-entry Token)
+     * matching the optional courseid/quizid filter.
      *
      * Uses a lightweight indexed COUNT query without joining user/quiz/course tables.
      *
@@ -682,7 +1208,7 @@ class penalty_manager {
     public static function count_active_locked_penalties(int $courseid = 0, int $quizid = 0): int {
         global $DB;
 
-        $where = 'penaltyuntil > :now';
+        $where = '(penaltyuntil > :now OR tokenlocked = 1)';
         $params = ['now' => time()];
 
         if ($courseid > 0) {
@@ -698,15 +1224,17 @@ class penalty_manager {
     }
 
     /**
-     * Reset an active penalty for an attempt while preserving violationcount, frozenseconds and historical logs.
+     * Reset an active penalty and/or Re-entry Token lock for an attempt while preserving
+     * violationcount, frozenseconds and historical logs.
      *
-     * Sets penaltyuntil = 0 inside a per-attempt distributed lock and transaction,
-     * and appends one 'manualreset' audit log row with the preserved historical violationcount.
+     * Sets penaltyuntil = 0, tokenlocked = 0, tokenlocktime = 0 inside a per-attempt distributed
+     * lock and transaction, and appends one 'manualreset' audit log row with the preserved
+     * historical violationcount.
      *
      * @param int $attemptid quiz attempt id.
      * @param int $userid student user id.
      * @param int $actorid proctor/teacher user id performing the reset.
-     * @return bool true if a penalty row was reset.
+     * @return bool true if a penalty or token lock was reset.
      */
     public static function reset_attempt_penalty(int $attemptid, int $userid, int $actorid): bool {
         global $DB;
@@ -721,13 +1249,17 @@ class penalty_manager {
             try {
                 $now = time();
                 $state = self::get_state($attemptid, $userid);
-                if (!$state || (int) $state->penaltyuntil <= $now) {
+                $haspenalty = $state && ((int) $state->penaltyuntil > $now);
+                $hastokenlock = $state && ((int) ($state->tokenlocked ?? 0) === 1);
+                if (!$state || (!$haspenalty && !$hastokenlock)) {
                     $transaction->allow_commit();
                     return false;
                 }
 
                 // Preserve violationcount and frozenseconds untouched for audit history.
                 $state->penaltyuntil = 0;
+                $state->tokenlocked = 0;
+                $state->tokenlocktime = 0;
                 $state->timemodified = $now;
                 $DB->update_record('local_examguard_penalty', $state);
 
@@ -743,8 +1275,10 @@ class penalty_manager {
                     'ipaddress' => getremoteaddr(),
                     'useragent' => '',
                     'extra' => json_encode([
-                        'actorid' => $actorid,
-                        'action' => 'manualreset',
+                        'actorid'           => $actorid,
+                        'action'            => 'manualreset',
+                        'cleared_penalty'   => $haspenalty ? 1 : 0,
+                        'cleared_tokenlock' => $hastokenlock ? 1 : 0,
                     ], JSON_UNESCAPED_SLASHES),
                     'timecreated' => $now,
                 ];
@@ -761,7 +1295,7 @@ class penalty_manager {
     }
 
     /**
-     * Reset all currently active penalties matching the optional courseid/quizid filter.
+     * Reset all currently active penalties and Re-entry Token locks matching the optional courseid/quizid filter.
      *
      * @param int $courseid optional course filter (0 = all).
      * @param int $quizid optional quiz filter (0 = all).
@@ -771,7 +1305,7 @@ class penalty_manager {
     public static function reset_all_active_penalties(int $courseid = 0, int $quizid = 0, int $actorid = 0): int {
         global $DB;
 
-        $where = 'penaltyuntil > :now';
+        $where = '(penaltyuntil > :now OR tokenlocked = 1)';
         $params = ['now' => time()];
         if ($courseid > 0) {
             $where .= ' AND courseid = :courseid';

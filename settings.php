@@ -69,6 +69,13 @@ if ($hassiteconfig) {
     $settings->add(new admin_setting_configcheckbox('local_examguard/headlock',
         get_string('headlock', 'local_examguard'), get_string('headlock_desc', 'local_examguard'), 1));
 
+    $settings->add(new admin_setting_configcheckbox('local_examguard/tokenenabled',
+        get_string('tokenenabled', 'local_examguard'), get_string('tokenenabled_desc', 'local_examguard'), 1));
+
+    $settings->add(new admin_setting_configtext('local_examguard/tokeninterval',
+        get_string('tokeninterval', 'local_examguard'), get_string('tokeninterval_desc', 'local_examguard'),
+        300, PARAM_INT));
+
     // AI / DOM poisoning.
     $settings->add(new admin_setting_heading('local_examguard/domheading',
         get_string('settingsheading_dom', 'local_examguard'), ''));

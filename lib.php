@@ -238,6 +238,33 @@ function local_examguard_coursemodule_standard_elements($formwrapper, $mform) {
     $mform->setType('examguard_lang', PARAM_ALPHANUMEXT);
     $mform->hideIf('examguard_lang', 'examguard_enabled', 'eq', 0);
 
+    // ── tokenenabled (Yes / No) ──────────────────────────────────────────
+    $defaulttokenenabled = \local_examguard\penalty_manager::setting_bool('tokenenabled', true) ? 1 : 0;
+    $mform->addElement('select', 'examguard_tokenenabled',
+        get_string('quiz_tokenenabled', 'local_examguard'),
+        [0 => get_string('no'), 1 => get_string('yes')]);
+    $mform->addHelpButton('examguard_tokenenabled', 'quiz_tokenenabled', 'local_examguard');
+    $mform->setDefault('examguard_tokenenabled', $defaulttokenenabled);
+    $mform->setType('examguard_tokenenabled', PARAM_INT);
+    $mform->hideIf('examguard_tokenenabled', 'examguard_enabled', 'eq', 0);
+
+    // ── tokeninterval (seconds, min 60) ──────────────────────────────────
+    $defaulttokeninterval = max(
+        \local_examguard\penalty_manager::MIN_TOKENINTERVAL,
+        \local_examguard\penalty_manager::setting_int(
+            'tokeninterval',
+            \local_examguard\penalty_manager::DEFAULT_TOKENINTERVAL
+        )
+    );
+    $mform->addElement('text', 'examguard_tokeninterval',
+        get_string('quiz_tokeninterval', 'local_examguard'));
+    $mform->addHelpButton('examguard_tokeninterval', 'quiz_tokeninterval', 'local_examguard');
+    $mform->setDefault('examguard_tokeninterval', $defaulttokeninterval);
+    $mform->setType('examguard_tokeninterval', PARAM_INT);
+    $mform->addRule('examguard_tokeninterval', null, 'numeric', null, 'client');
+    $mform->hideIf('examguard_tokeninterval', 'examguard_enabled', 'eq', 0);
+    $mform->hideIf('examguard_tokeninterval', 'examguard_tokenenabled', 'eq', 0);
+
     // ── Pre-populate when editing an existing quiz ────────────────────────
     $quizid = 0;
     if (method_exists($formwrapper, 'get_instance')) {
@@ -258,6 +285,8 @@ function local_examguard_coursemodule_standard_elements($formwrapper, $mform) {
             $mform->setDefault('examguard_freezetimermax',    (int) $existing->freezetimermax);
             $mform->setDefault('examguard_watermark',         isset($existing->watermark) ? (int) $existing->watermark : $defaultwatermark);
             $mform->setDefault('examguard_lang',              isset($existing->lang) ? $existing->lang : $defaultlang);
+            $mform->setDefault('examguard_tokenenabled',      isset($existing->tokenenabled) ? (int) $existing->tokenenabled : $defaulttokenenabled);
+            $mform->setDefault('examguard_tokeninterval',     isset($existing->tokeninterval) ? max(\local_examguard\penalty_manager::MIN_TOKENINTERVAL, (int) $existing->tokeninterval) : $defaulttokeninterval);
         }
     }
 }
@@ -300,15 +329,28 @@ function local_examguard_coursemodule_edit_post_actions($data, $course) {
     );
     $defaultwatermark = \local_examguard\penalty_manager::setting_bool('watermarkenabled', true) ? 1 : 0;
     $defaultlang = \local_examguard\lang_helper::resolve_lang(null);
+    $defaulttokenenabled = \local_examguard\penalty_manager::setting_bool('tokenenabled', true) ? 1 : 0;
+    $defaulttokeninterval = max(
+        \local_examguard\penalty_manager::MIN_TOKENINTERVAL,
+        \local_examguard\penalty_manager::setting_int(
+            'tokeninterval',
+            \local_examguard\penalty_manager::DEFAULT_TOKENINTERVAL
+        )
+    );
 
-    $now        = time();
-    $enabled    = (int) ($data->examguard_enabled ?? 0);
-    $penalty    = max(1, (int) ($data->examguard_penaltyseconds ?? $defaultpenalty));
-    $maxpenalty = max($penalty, (int) ($data->examguard_maxpenaltyseconds ?? $defaultmaxpenalty));
-    $freeze     = max(0, (int) ($data->examguard_freezetimermax ?? $defaultfreeze));
-    $watermark  = (int) ($data->examguard_watermark ?? $defaultwatermark);
-    $rawlang    = (string) ($data->examguard_lang ?? $defaultlang);
-    $lang       = in_array($rawlang, ['id', 'en', 'auto'], true) ? $rawlang : $defaultlang;
+    $now           = time();
+    $enabled       = (int) ($data->examguard_enabled ?? 0);
+    $penalty       = max(1, (int) ($data->examguard_penaltyseconds ?? $defaultpenalty));
+    $maxpenalty    = max($penalty, (int) ($data->examguard_maxpenaltyseconds ?? $defaultmaxpenalty));
+    $freeze        = max(0, (int) ($data->examguard_freezetimermax ?? $defaultfreeze));
+    $watermark     = (int) ($data->examguard_watermark ?? $defaultwatermark);
+    $rawlang       = (string) ($data->examguard_lang ?? $defaultlang);
+    $lang          = in_array($rawlang, ['id', 'en', 'auto'], true) ? $rawlang : $defaultlang;
+    $tokenenabled  = isset($data->examguard_tokenenabled) ? ((int) $data->examguard_tokenenabled ? 1 : 0) : $defaulttokenenabled;
+    $tokeninterval = max(
+        \local_examguard\penalty_manager::MIN_TOKENINTERVAL,
+        (int) ($data->examguard_tokeninterval ?? $defaulttokeninterval)
+    );
 
     $existing = $DB->get_record('local_examguard_quiz', ['quizid' => $quizid]);
     if ($existing) {
@@ -318,9 +360,17 @@ function local_examguard_coursemodule_edit_post_actions($data, $course) {
         $existing->freezetimermax    = $freeze;
         $existing->watermark         = $watermark;
         $existing->lang              = $lang;
+        $existing->tokenenabled      = $tokenenabled;
+        $existing->tokeninterval     = $tokeninterval;
+        if (($enabled === 1 || $tokenenabled === 1) && empty($existing->tokensecret)) {
+            $existing->tokensecret = \local_examguard\penalty_manager::generate_token_secret();
+        }
         $existing->timemodified      = $now;
         $DB->update_record('local_examguard_quiz', $existing);
     } else {
+        $secret = ($enabled === 1 || $tokenenabled === 1)
+            ? \local_examguard\penalty_manager::generate_token_secret()
+            : null;
         $DB->insert_record('local_examguard_quiz', (object) [
             'quizid'            => $quizid,
             'enabled'           => $enabled,
@@ -329,6 +379,9 @@ function local_examguard_coursemodule_edit_post_actions($data, $course) {
             'freezetimermax'    => $freeze,
             'watermark'         => $watermark,
             'lang'              => $lang,
+            'tokenenabled'      => $tokenenabled,
+            'tokeninterval'     => $tokeninterval,
+            'tokensecret'       => $secret,
             'timecreated'       => $now,
             'timemodified'      => $now,
         ]);

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" ?>
-<XMLDB PATH="local/examguard/db" VERSION="2026120200"
+<XMLDB PATH="local/examguard/db" VERSION="2026120400"
     COMMENT="ExamGuard: violation log and per-attempt penalty state"
     xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
     xsi:noNamespaceSchemaLocation="../../../lib/xmldb/xmldb.xsd"
@@ -48,6 +48,8 @@
         <FIELD NAME="frozenseconds" TYPE="int" LENGTH="10" NOTNULL="true" DEFAULT="0" SEQUENCE="false"/>
         <FIELD NAME="firstpenalty" TYPE="int" LENGTH="10" NOTNULL="true" DEFAULT="0" SEQUENCE="false"/>
         <FIELD NAME="lastpenalty" TYPE="int" LENGTH="10" NOTNULL="true" DEFAULT="0" SEQUENCE="false"/>
+        <FIELD NAME="tokenlocked" TYPE="int" LENGTH="1" NOTNULL="true" DEFAULT="0" SEQUENCE="false"/>
+        <FIELD NAME="tokenlocktime" TYPE="int" LENGTH="10" NOTNULL="true" DEFAULT="0" SEQUENCE="false"/>
         <FIELD NAME="timecreated" TYPE="int" LENGTH="10" NOTNULL="true" DEFAULT="0" SEQUENCE="false"/>
         <FIELD NAME="timemodified" TYPE="int" LENGTH="10" NOTNULL="true" DEFAULT="0" SEQUENCE="false"/>
       </FIELDS>
@@ -61,6 +63,8 @@
         <INDEX NAME="quizid_penaltyuntil" UNIQUE="false" FIELDS="quizid, penaltyuntil"/>
         <INDEX NAME="courseid_penaltyuntil" UNIQUE="false" FIELDS="courseid, penaltyuntil"/>
         <INDEX NAME="timemodified" UNIQUE="false" FIELDS="timemodified"/>
+        <INDEX NAME="quizid_tokenlocked" UNIQUE="false" FIELDS="quizid, tokenlocked"/>
+        <INDEX NAME="courseid_tokenlocked" UNIQUE="false" FIELDS="courseid, tokenlocked"/>
       </INDEXES>
     </TABLE>
 
@@ -75,6 +79,9 @@
         <FIELD NAME="freezetimermax"    TYPE="int"  LENGTH="10" NOTNULL="true" DEFAULT="600" SEQUENCE="false"/>
         <FIELD NAME="watermark"      TYPE="int"  LENGTH="1"  NOTNULL="true" DEFAULT="1"   SEQUENCE="false"/>
         <FIELD NAME="lang"           TYPE="char" LENGTH="10" NOTNULL="true" DEFAULT="id"  SEQUENCE="false"/>
+        <FIELD NAME="tokenenabled"   TYPE="int"  LENGTH="1"  NOTNULL="true" DEFAULT="1"   SEQUENCE="false"/>
+        <FIELD NAME="tokeninterval"  TYPE="int"  LENGTH="10" NOTNULL="true" DEFAULT="300" SEQUENCE="false"/>
+        <FIELD NAME="tokensecret"    TYPE="char" LENGTH="64" NOTNULL="false" SEQUENCE="false"/>
         <FIELD NAME="timecreated"    TYPE="int"  LENGTH="10" NOTNULL="true" DEFAULT="0"   SEQUENCE="false"/>
         <FIELD NAME="timemodified"   TYPE="int"  LENGTH="10" NOTNULL="true" DEFAULT="0"   SEQUENCE="false"/>
       </FIELDS>

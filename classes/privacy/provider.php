@@ -67,6 +67,8 @@ class provider implements \core_privacy\local\metadata\provider, core_userlist_p
             'frozenseconds' => 'privacy:metadata:local_examguard_penalty:frozenseconds',
             'firstpenalty' => 'privacy:metadata:local_examguard_penalty:firstpenalty',
             'lastpenalty' => 'privacy:metadata:local_examguard_penalty:lastpenalty',
+            'tokenlocked' => 'privacy:metadata:local_examguard_penalty:tokenlocked',
+            'tokenlocktime' => 'privacy:metadata:local_examguard_penalty:tokenlocktime',
         ], 'privacy:metadata:local_examguard_penalty');
 
         return $collection;
@@ -170,6 +172,8 @@ class provider implements \core_privacy\local\metadata\provider, core_userlist_p
                         'frozenseconds' => (int) $state->frozenseconds,
                         'firstpenalty' => $state->firstpenalty ? transform::datetime($state->firstpenalty) : '',
                         'lastpenalty' => $state->lastpenalty ? transform::datetime($state->lastpenalty) : '',
+                        'tokenlocked' => transform::yesno(!empty($state->tokenlocked)),
+                        'tokenlocktime' => !empty($state->tokenlocktime) ? transform::datetime($state->tokenlocktime) : '',
                     ];
                 }
                 writer::with_context($context)->export_data(

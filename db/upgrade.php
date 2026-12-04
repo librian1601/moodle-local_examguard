@@ -124,5 +124,50 @@ function xmldb_local_examguard_upgrade($oldversion) {
         upgrade_plugin_savepoint(true, 2026120200, 'local', 'examguard');
     }
 
+    if ($oldversion < 2026120400) {
+        // Add rotating Re-entry Token settings to local_examguard_quiz.
+        $quiztable = new xmldb_table('local_examguard_quiz');
+
+        $fieldtokenenabled = new xmldb_field('tokenenabled', XMLDB_TYPE_INTEGER, '1', null, XMLDB_NOTNULL, null, '1', 'lang');
+        if (!$dbman->field_exists($quiztable, $fieldtokenenabled)) {
+            $dbman->add_field($quiztable, $fieldtokenenabled);
+        }
+
+        $fieldtokeninterval = new xmldb_field('tokeninterval', XMLDB_TYPE_INTEGER, '10', null, XMLDB_NOTNULL, null, '300', 'tokenenabled');
+        if (!$dbman->field_exists($quiztable, $fieldtokeninterval)) {
+            $dbman->add_field($quiztable, $fieldtokeninterval);
+        }
+
+        $fieldtokensecret = new xmldb_field('tokensecret', XMLDB_TYPE_CHAR, '64', null, null, null, null, 'tokeninterval');
+        if (!$dbman->field_exists($quiztable, $fieldtokensecret)) {
+            $dbman->add_field($quiztable, $fieldtokensecret);
+        }
+
+        // Add token lock state columns and indexes to local_examguard_penalty.
+        $penaltytable = new xmldb_table('local_examguard_penalty');
+
+        $fieldtokenlocked = new xmldb_field('tokenlocked', XMLDB_TYPE_INTEGER, '1', null, XMLDB_NOTNULL, null, '0', 'lastpenalty');
+        if (!$dbman->field_exists($penaltytable, $fieldtokenlocked)) {
+            $dbman->add_field($penaltytable, $fieldtokenlocked);
+        }
+
+        $fieldtokenlocktime = new xmldb_field('tokenlocktime', XMLDB_TYPE_INTEGER, '10', null, XMLDB_NOTNULL, null, '0', 'tokenlocked');
+        if (!$dbman->field_exists($penaltytable, $fieldtokenlocktime)) {
+            $dbman->add_field($penaltytable, $fieldtokenlocktime);
+        }
+
+        $idxquiztokenlocked = new xmldb_index('quizid_tokenlocked', XMLDB_INDEX_NOTUNIQUE, ['quizid', 'tokenlocked']);
+        if (!$dbman->index_exists($penaltytable, $idxquiztokenlocked)) {
+            $dbman->add_index($penaltytable, $idxquiztokenlocked);
+        }
+
+        $idxcoursetokenlocked = new xmldb_index('courseid_tokenlocked', XMLDB_INDEX_NOTUNIQUE, ['courseid', 'tokenlocked']);
+        if (!$dbman->index_exists($penaltytable, $idxcoursetokenlocked)) {
+            $dbman->add_index($penaltytable, $idxcoursetokenlocked);
+        }
+
+        upgrade_plugin_savepoint(true, 2026120400, 'local', 'examguard');
+    }
+
     return true;
 }

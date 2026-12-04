@@ -52,6 +52,10 @@ $string['freezetimermax'] = 'Maximum frozen seconds per attempt';
 $string['freezetimermax_desc'] = 'Upper limit of extra quiz time a student may accumulate through penalties in one attempt. Set to 0 for no limit. Stops abuse by deliberately leaving the page repeatedly.';
 $string['headlock'] = 'Hide quiz content before JavaScript loads';
 $string['headlock_desc'] = 'On an attempt page that is still under penalty, hides the quiz content from the very first paint so questions cannot flash while the page reloads. A 10 second failsafe reveals the page if the JavaScript fails to load.';
+$string['tokenenabled'] = 'Require rotating Re-entry Token when leaving exam page';
+$string['tokenenabled_desc'] = 'Default setting for quizzes. When enabled, a student who leaves the active exam page (via back button, URL bar, breadcrumb, logout, or reopening the tab) is locked behind a server-side Re-entry Token gate until they enter the current invigilator token or an invigilator resets their lock.';
+$string['tokeninterval'] = 'Re-entry Token rotation interval (seconds)';
+$string['tokeninterval_desc'] = 'Default lifetime of each rotating Re-entry Token in seconds (minimum 60, default 300 = 5 minutes). Deterministic across load-balanced servers without requiring cron.';
 
 // Settings: DOM poisoning.
 $string['settingsheading_dom'] = 'AI assistant and copy-scraper poisoning';
@@ -124,6 +128,8 @@ $string['eventtype_overlayremoved'] = 'Penalty screen tampered with';
 $string['eventtype_devtools'] = 'Developer tools shortcut';
 $string['eventtype_manualunlock'] = 'Manually unlocked';
 $string['eventtype_manualreset'] = 'Penalty reset by proctor';
+$string['eventtype_attemptleave'] = 'Left exam page (escape blocked)';
+$string['eventtype_tokenunlock'] = 'Unlocked via Re-entry Token';
 $string['eventtype_unknown'] = 'Other';
 
 // JavaScript strings (injected as JSON into the attempt page).
@@ -172,6 +178,12 @@ $string['quiz_lang']                = 'Display language';
 $string['quiz_lang_desc']           = 'Language used for overlay, countdown, warnings and security messages in this quiz. Choose Bahasa Indonesia, English, or follow Moodle language.';
 $string['quiz_lang_help']           = 'Language used for overlay, countdown, warnings and security messages in this quiz. Choose Bahasa Indonesia, English, or follow Moodle language.';
 $string['quiz_lang_auto']           = 'Follow Moodle language';
+$string['quiz_tokenenabled']        = 'Require rotating Re-entry Token on page exit';
+$string['quiz_tokenenabled_desc']   = 'Locks the attempt with a server-side Re-entry Token whenever the student leaves the active exam page.';
+$string['quiz_tokenenabled_help']   = 'When enabled, if a student leaves the active exam page (such as navigating back to the course, changing URL, closing the tab, or logging out), a violation is recorded and the student must enter the rotating invigilator Re-entry Token (or be unlocked by the proctor) to resume.';
+$string['quiz_tokeninterval']       = 'Re-entry Token rotation interval (seconds)';
+$string['quiz_tokeninterval_desc']  = 'How often the Re-entry Token rotates automatically in seconds (minimum 60, default 300 = 5 minutes).';
+$string['quiz_tokeninterval_help']  = 'Duration in seconds before the 6-character Re-entry Token rotates automatically. Minimum is 60 seconds; default is 300 seconds (5 minutes).';
 $string['domswap_placeholder']      = '[Exam Access Temporarily Blocked by Security System - Return Focus to Exam Screen]';
 $string['duplicatetab_title']       = 'Quiz Already Open in Another Tab';
 $string['duplicatetab_desc']        = 'You already have this quiz open in another tab. Please return to the active exam tab, or close that tab and click the button below to continue here.';
@@ -186,7 +198,33 @@ $string['activelocks_search_placeholder'] = 'Search student name, username, emai
 $string['activelocks_search_btn']         = 'Search';
 $string['activelocks_refresh']            = 'Refresh';
 $string['th_remaining']                   = 'Penalty remaining';
+$string['th_lockstatus']                  = 'Lock status / Remaining';
 $string['th_totalviolations']             = 'Total violations';
+$string['activelocks_status_token']       = 'Awaiting Token (Left Exam Page)';
+$string['activelocks_status_penalty']     = 'Penalty Screen ({$a})';
+
+// Rotating Re-entry Token (student gate & proctor dashboard).
+$string['tokengate_title']                = 'Exam Access Locked — Enter Invigilator Token';
+$string['tokengate_desc']                 = 'The system detected that you left the active exam page. This violation has been recorded. Please request the current 6-character Re-entry Token (which changes automatically every few minutes) from your room invigilator to resume the exam.';
+$string['tokengate_student']              = 'Student: {$a->fullname} ({$a->username})';
+$string['tokengate_violations']           = 'Recorded violations on this attempt: {$a}';
+$string['tokengate_label']                = 'Re-entry Token (6 characters)';
+$string['tokengate_placeholder']          = 'e.g. A7K9P2';
+$string['tokengate_submit']               = 'Unlock Exam';
+$string['tokengate_empty']                = 'Please enter the 6-character Re-entry Token from your invigilator.';
+$string['tokengate_invalid']              = 'Invalid or expired Re-entry Token. Please ask your invigilator for the active token.';
+$string['tokengate_ratelimited']          = 'Too many failed token attempts. Please wait {$a} seconds before trying again.';
+$string['tokengate_autounlock_hint']      = 'If the invigilator unlocks your attempt from the proctor dashboard, this page will resume your exam automatically.';
+$string['proctortoken_heading']           = 'Re-entry Token (Auto-rotating)';
+$string['proctortoken_subtitle']          = 'Give this code only to verified students who were locked after leaving the exam page.';
+$string['proctortoken_countdown']         = 'Rotates automatically in {$a}';
+$string['proctortoken_interval_badge']    = 'Every {$a}';
+$string['proctortoken_copy']              = 'Copy Token';
+$string['proctortoken_copied']            = 'Copied!';
+$string['proctortoken_rotate_btn']        = 'Randomize Token Now';
+$string['proctortoken_rotate_confirm']    = 'Generate a brand-new Re-entry Token immediately? The current token will become invalid right away.';
+$string['proctortoken_rotate_done']       = 'Re-entry Token has been rotated immediately. The previous token is now invalid.';
+$string['proctortoken_refresh_error']     = 'Could not refresh token automatically. Reload the page to see the latest code.';
 $string['resetpenalty']                   = 'Reset Penalty';
 $string['resetpenalty_confirm']           = 'Reset the active penalty for {$a}? Their violation count and audit history will be preserved.';
 $string['resetpenalty_done']              = 'Penalty reset for {$a}. Violation history has been preserved.';
@@ -251,5 +289,7 @@ $string['privacy:metadata:local_examguard_penalty:penaltyuntil'] = 'Timestamp un
 $string['privacy:metadata:local_examguard_penalty:frozenseconds'] = 'Total quiz time that was frozen because of penalties.';
 $string['privacy:metadata:local_examguard_penalty:firstpenalty'] = 'Timestamp of the first recorded penalty on this attempt.';
 $string['privacy:metadata:local_examguard_penalty:lastpenalty'] = 'Timestamp of the most recent recorded penalty on this attempt.';
+$string['privacy:metadata:local_examguard_penalty:tokenlocked'] = 'Whether the attempt is currently locked awaiting an invigilator Re-entry Token.';
+$string['privacy:metadata:local_examguard_penalty:tokenlocktime'] = 'Timestamp when the attempt was locked awaiting a Re-entry Token.';
 $string['privacy:path:logs'] = 'ExamGuard violations';
 $string['privacy:path:penalty'] = 'ExamGuard penalty state';

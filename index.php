@@ -201,6 +201,29 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && $action !== '') {
         }
         redirect($pageurl);
     }
+
+    if ($action === 'rotatetoken') {
+        $targetquizid = ($cmid > 0) ? $quizid : optional_param('quizid', 0, PARAM_INT);
+        $targetquiz = ($targetquizid > 0) ? $DB->get_record('quiz', ['id' => $targetquizid]) : false;
+        if (!$targetquiz) {
+            throw new \moodle_exception('errorinvalidattempt', 'local_examguard');
+        }
+        if ($courseid > 0 && (int) $targetquiz->course !== $courseid) {
+            throw new \moodle_exception('errornopermission', 'local_examguard');
+        }
+        $targetcm = get_coursemodule_from_instance('quiz', $targetquiz->id, $targetquiz->course, false, IGNORE_MISSING);
+        $targetctx = $targetcm
+            ? context_module::instance($targetcm->id)
+            : context_course::instance((int) $targetquiz->course);
+        if (!has_capability('local/examguard:manage', $targetctx)
+                && !has_capability('moodle/site:config', context_system::instance())) {
+            require_capability('local/examguard:manage', $targetctx);
+        }
+
+        \local_examguard\penalty_manager::rotate_quiz_token_secret((int) $targetquiz->id);
+        \core\notification::success(get_string('proctortoken_rotate_done', 'local_examguard'));
+        redirect($pageurl);
+    }
 }
 
 // Build the logs table early so download requests (CSV/Excel) send headers cleanly before HTML.
@@ -236,8 +259,11 @@ if (!$cmid) {
     } else {
         $quizzes = $DB->get_records_sql("SELECT DISTINCT q.id, q.name
                                            FROM {quiz} q
-                                           JOIN {local_examguard_logs} l ON l.quizid = q.id
+                                      LEFT JOIN {local_examguard_logs} l ON l.quizid = q.id
+                                      LEFT JOIN {local_examguard_quiz} eq ON eq.quizid = q.id AND eq.enabled = 1
+                                      LEFT JOIN {local_examguard_penalty} p ON p.quizid = q.id
                                           WHERE q.course = :courseid
+                                            AND (l.id IS NOT NULL OR eq.id IS NOT NULL OR p.id IS NOT NULL)
                                        ORDER BY q.name", ['courseid' => $courseid]);
     }
 }
@@ -289,6 +315,199 @@ $formatremaining = function(int $secs): string {
     }
     return sprintf('%02d:%02d', $m, $s);
 };
+
+// Build Proctor Live Re-entry Token Card (single-quiz context when ExamGuard + tokenenabled == 1).
+$tokencard = '';
+$tokencardjs = '';
+if ($quizid > 0 && \local_examguard\penalty_manager::setting_bool('enabled', true)) {
+    $tokenquizcfg = \local_examguard\penalty_manager::get_quiz_config($quizid);
+    if ($tokenquizcfg !== null && (!isset($tokenquizcfg->tokenenabled) || (int) $tokenquizcfg->tokenenabled === 1)) {
+        $tokencmid = $cmid;
+        $tokenquizrec = $DB->get_record('quiz', ['id' => $quizid]);
+        if ($tokencmid <= 0 && $tokenquizrec) {
+            $tcm = get_coursemodule_from_instance('quiz', $tokenquizrec->id, $tokenquizrec->course, false, IGNORE_MISSING);
+            $tokencmid = $tcm ? (int) $tcm->id : 0;
+        }
+        $tokenctx = ($tokencmid > 0)
+            ? context_module::instance($tokencmid)
+            : ($tokenquizrec ? context_course::instance((int) $tokenquizrec->course) : $context);
+        $canviewtoken = has_capability('local/examguard:viewreport', $tokenctx)
+            || has_capability('local/examguard:manage', $tokenctx);
+        $canrotatetoken = has_capability('local/examguard:manage', $tokenctx)
+            || has_capability('moodle/site:config', context_system::instance());
+
+        if ($canviewtoken && $tokencmid > 0) {
+            $tokeninfo = \local_examguard\penalty_manager::get_active_quiz_token($quizid);
+            $intervaltext = format_time((int) $tokeninfo['interval']);
+
+            $tokencard .= html_writer::start_div('card mb-4 border-primary shadow-sm examguard-proctor-token-card');
+            $tokencard .= html_writer::start_div('card-header bg-primary text-white d-flex flex-wrap justify-content-between align-items-center gap-2');
+            $tokencard .= html_writer::div(
+                html_writer::tag('strong', get_string('proctortoken_heading', 'local_examguard'), ['class' => 'h5 mb-0 text-white'])
+                . ' '
+                . html_writer::span(
+                    get_string('proctortoken_interval_badge', 'local_examguard', $intervaltext),
+                    'badge badge-light bg-light text-dark ms-2'
+                ),
+                'd-flex align-items-center flex-wrap'
+            );
+
+            if ($canrotatetoken) {
+                $rotateconfirm = get_string('proctortoken_rotate_confirm', 'local_examguard');
+                $rotateform = html_writer::start_tag('form', [
+                    'method'   => 'post',
+                    'action'   => new moodle_url('/local/examguard/index.php'),
+                    'class'    => 'd-inline mb-0',
+                    'onsubmit' => 'return confirm(' . json_encode($rotateconfirm,
+                        JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) . ');',
+                ]);
+                $rotateform .= html_writer::empty_tag('input', ['type' => 'hidden', 'name' => 'sesskey', 'value' => sesskey()]);
+                $rotateform .= html_writer::empty_tag('input', ['type' => 'hidden', 'name' => 'action', 'value' => 'rotatetoken']);
+                if ($cmid > 0) {
+                    $rotateform .= html_writer::empty_tag('input', ['type' => 'hidden', 'name' => 'cmid', 'value' => $cmid]);
+                } else {
+                    if ($courseid > 0) {
+                        $rotateform .= html_writer::empty_tag('input', ['type' => 'hidden', 'name' => 'courseid', 'value' => $courseid]);
+                    }
+                    $rotateform .= html_writer::empty_tag('input', ['type' => 'hidden', 'name' => 'quizid', 'value' => $quizid]);
+                }
+                if ($search !== '') {
+                    $rotateform .= html_writer::empty_tag('input', ['type' => 'hidden', 'name' => 'search', 'value' => $search]);
+                }
+                if ($q !== '') {
+                    $rotateform .= html_writer::empty_tag('input', ['type' => 'hidden', 'name' => 'q', 'value' => $q]);
+                }
+                $rotateform .= html_writer::empty_tag('input', [
+                    'type'  => 'submit',
+                    'class' => 'btn btn-warning btn-sm font-weight-bold fw-bold',
+                    'value' => get_string('proctortoken_rotate_btn', 'local_examguard'),
+                ]);
+                $rotateform .= html_writer::end_tag('form');
+                $tokencard .= $rotateform;
+            }
+            $tokencard .= html_writer::end_div(); // card-header.
+
+            $tokencard .= html_writer::start_div('card-body d-flex flex-wrap justify-content-between align-items-center gap-3');
+            $tokencard .= html_writer::start_div('');
+            $tokencard .= html_writer::div(get_string('proctortoken_subtitle', 'local_examguard'), 'text-muted small mb-2');
+            $tokencard .= html_writer::start_div('d-flex flex-wrap align-items-center gap-2');
+            $tokencard .= html_writer::span(
+                s($tokeninfo['code']),
+                'd-inline-block px-3 py-2 bg-light border rounded font-weight-bold fw-bold text-primary me-2',
+                [
+                    'id'    => 'examguard-proctor-token-code',
+                    'style' => 'font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;'
+                        . 'font-size:2rem;letter-spacing:0.35rem;line-height:1.1;',
+                ]
+            );
+            $tokencard .= html_writer::tag('button', get_string('proctortoken_copy', 'local_examguard'), [
+                'type'  => 'button',
+                'id'    => 'examguard-proctor-token-copy',
+                'class' => 'btn btn-outline-primary btn-sm',
+            ]);
+            $tokencard .= html_writer::end_div();
+            $tokencard .= html_writer::end_div();
+
+            $countdownspan = html_writer::span(
+                $formatremaining((int) $tokeninfo['remaining']),
+                'font-weight-bold fw-bold text-dark',
+                ['id' => 'examguard-proctor-token-clock', 'style' => 'font-variant-numeric:tabular-nums;']
+            );
+            $tokencard .= html_writer::div(
+                html_writer::div(
+                    get_string('proctortoken_countdown', 'local_examguard', $countdownspan),
+                    'h6 mb-0'
+                )
+                . html_writer::div('', 'small text-danger mt-1 d-none', ['id' => 'examguard-proctor-token-error']),
+                'text-md-end text-md-right'
+            );
+
+            $tokencard .= html_writer::end_div(); // card-body.
+            $tokencard .= html_writer::end_div(); // card.
+
+            $tokencfgjson = json_encode([
+                'ajaxurl'     => (new moodle_url('/local/examguard/ajax.php'))->out(false),
+                'sesskey'     => sesskey(),
+                'quizid'      => $quizid,
+                'cmid'        => $tokencmid,
+                'expiresat'   => (int) $tokeninfo['expiresat'],
+                'servernow'   => (int) $tokeninfo['servernow'],
+                'copyLabel'   => get_string('proctortoken_copy', 'local_examguard'),
+                'copiedLabel' => get_string('proctortoken_copied', 'local_examguard'),
+                'errorLabel'  => get_string('proctortoken_refresh_error', 'local_examguard'),
+            ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
+                | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
+
+            $tokencardjs = "(function(){"
+                . "var cfg=" . $tokencfgjson . ";"
+                . "var codeEl=document.getElementById('examguard-proctor-token-code');"
+                . "var clockEl=document.getElementById('examguard-proctor-token-clock');"
+                . "var copyBtn=document.getElementById('examguard-proctor-token-copy');"
+                . "var errEl=document.getElementById('examguard-proctor-token-error');"
+                . "if(!codeEl||!clockEl){return;}"
+                . "var offset=cfg.servernow-Math.floor(new Date().getTime()/1000);"
+                . "var expiresAt=cfg.expiresat;"
+                . "var fetching=false;"
+                . "function pad(n){return n<10?'0'+n:String(n);}"
+                . "function fmt(s){s=Math.max(0,Math.floor(s));var h=Math.floor(s/3600),m=Math.floor((s%3600)/60),r=s%60;"
+                . "return h>0?pad(h)+':'+pad(m)+':'+pad(r):pad(m)+':'+pad(r);}"
+                . "function fetchLatest(){"
+                . "if(fetching){return;}"
+                . "fetching=true;"
+                . "var body='action=proctortoken&sesskey='+encodeURIComponent(cfg.sesskey)"
+                . "+'&quizid='+encodeURIComponent(cfg.quizid)+'&cmid='+encodeURIComponent(cfg.cmid);"
+                . "function onData(d){"
+                . "fetching=false;"
+                . "if(!d||d.status!=='ok'||!d.enabled||!d.code){"
+                . "if(errEl){errEl.textContent=cfg.errorLabel;errEl.className='small text-danger mt-1';}"
+                . "window.setTimeout(fetchLatest,5000);return;"
+                . "}"
+                . "codeEl.textContent=d.code;"
+                . "offset=d.servernow-Math.floor(new Date().getTime()/1000);"
+                . "expiresAt=d.expiresat;"
+                . "if(errEl){errEl.textContent='';errEl.className='small text-danger mt-1 d-none';}"
+                . "tick();"
+                . "}"
+                . "function onErr(){fetching=false;if(errEl){errEl.textContent=cfg.errorLabel;errEl.className='small text-danger mt-1';}"
+                . "window.setTimeout(fetchLatest,5000);}"
+                . "if(window.fetch){"
+                . "window.fetch(cfg.ajaxurl,{method:'POST',credentials:'same-origin',"
+                . "headers:{'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8'},body:body})"
+                . ".then(function(r){return r.json();}).then(onData).catch(onErr);"
+                . "}else{"
+                . "var xhr=new XMLHttpRequest();xhr.open('POST',cfg.ajaxurl,true);"
+                . "xhr.setRequestHeader('Content-Type','application/x-www-form-urlencoded;charset=UTF-8');"
+                . "xhr.onreadystatechange=function(){if(xhr.readyState!==4){return;}"
+                . "try{onData(JSON.parse(xhr.responseText));}catch(e){onErr();}};"
+                . "xhr.send(body);"
+                . "}"
+                . "}"
+                . "function tick(){"
+                . "var now=Math.floor(new Date().getTime()/1000)+offset;"
+                . "var rem=expiresAt-now;"
+                . "if(rem<=0){clockEl.textContent='00:00';fetchLatest();return;}"
+                . "clockEl.textContent=fmt(rem);"
+                . "}"
+                . "if(copyBtn){"
+                . "copyBtn.addEventListener('click',function(){"
+                . "var txt=(codeEl.textContent||'').trim();"
+                . "if(!txt){return;}"
+                . "function markCopied(){copyBtn.textContent=cfg.copiedLabel;"
+                . "window.setTimeout(function(){copyBtn.textContent=cfg.copyLabel;},1500);}"
+                . "if(navigator.clipboard&&navigator.clipboard.writeText){"
+                . "navigator.clipboard.writeText(txt).then(markCopied).catch(function(){});"
+                . "}else{"
+                . "var ta=document.createElement('textarea');ta.value=txt;ta.style.position='fixed';ta.style.opacity='0';"
+                . "document.body.appendChild(ta);ta.select();try{document.execCommand('copy');markCopied();}catch(e){}"
+                . "document.body.removeChild(ta);"
+                . "}"
+                . "});"
+                . "}"
+                . "tick();window.setInterval(tick,1000);"
+                . "})();";
+        }
+    }
+}
 
 // Build Top Panel: "Sedang Terkunci Saat Ini" (Active Locks Panel).
 $activepanel = html_writer::start_div('card mb-4 examguard-active-locks-panel');
@@ -401,7 +620,7 @@ if (empty($activelocks)) {
     if (!$cmid) {
         $activepanel .= html_writer::tag('th', get_string('th_quiz', 'local_examguard'));
     }
-    $activepanel .= html_writer::tag('th', get_string('th_remaining', 'local_examguard'));
+    $activepanel .= html_writer::tag('th', get_string('th_lockstatus', 'local_examguard'));
     $activepanel .= html_writer::tag('th', get_string('th_totalviolations', 'local_examguard'));
     $activepanel .= html_writer::tag('th', get_string('th_frozen', 'local_examguard'));
     if ($canmanage) {
@@ -423,11 +642,25 @@ if (empty($activelocks)) {
             ['class' => 'font-weight-bold fw-bold']
         ) . html_writer::div($meta, 'examguard-muted');
 
-        $remainingcell = html_writer::span(
-            $formatremaining((int) $lock->remaining),
-            'examguard-countdown-live',
-            ['data-examguard-until' => (int) $lock->penaltyuntil]
-        );
+        $statusparts = [];
+        if (!empty($lock->tokenlocked)) {
+            $statusparts[] = html_writer::span(
+                get_string('activelocks_status_token', 'local_examguard'),
+                'badge badge-warning bg-warning text-dark d-inline-block mb-1'
+            );
+        }
+        if ((int) $lock->remaining > 0) {
+            $clockhtml = html_writer::span(
+                $formatremaining((int) $lock->remaining),
+                'examguard-countdown-live text-white',
+                ['data-examguard-until' => (int) $lock->penaltyuntil]
+            );
+            $statusparts[] = html_writer::span(
+                get_string('activelocks_status_penalty', 'local_examguard', $clockhtml),
+                'badge badge-danger bg-danger text-white d-inline-block'
+            );
+        }
+        $remainingcell = html_writer::div(implode(' ', $statusparts), 'd-flex flex-wrap align-items-center gap-1');
 
         $frozencell = ((int) $lock->frozenseconds > 0) ? format_time((int) $lock->frozenseconds) : '-';
 
@@ -619,6 +852,9 @@ if ($canexportgrades) {
     );
 }
 echo html_writer::div(get_string('reportintro', 'local_examguard'), 'alert alert-info');
+if ($tokencard !== '') {
+    echo $tokencard;
+}
 echo $activepanel;
 echo $summaryhtml;
 echo html_writer::tag('h4', get_string('historylogs_heading', 'local_examguard'), ['class' => 'mt-3 mb-2']);
@@ -626,6 +862,9 @@ echo $filterhtml;
 $table->out($perpage, true);
 if (!empty($activelocks)) {
     echo html_writer::tag('script', $countdownjs);
+}
+if ($tokencardjs !== '') {
+    echo html_writer::tag('script', $tokencardjs);
 }
 $creditslink = html_writer::link(
     'https://librian.my.id',

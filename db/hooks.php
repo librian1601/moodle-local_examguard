@@ -30,6 +30,11 @@ defined('MOODLE_INTERNAL') || die();
 $callbacks = [
     [
         'hook' => \core\hook\output\before_http_headers::class,
+        'callback' => [\local_examguard\hook_listener::class, 'enforce_active_attempt_guard'],
+        'priority' => 200,
+    ],
+    [
+        'hook' => \core\hook\output\before_http_headers::class,
         'callback' => [\local_examguard\hook_listener::class, 'promote_quiz_secondary_tab'],
         'priority' => 100,
     ],

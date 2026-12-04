@@ -40,6 +40,7 @@
     var OVERLAY_ID = 'examguard-penalty-overlay';
     var DUPLICATE_OVERLAY_ID = 'examguard-duplicatetab-overlay';
     var WATERMARK_ID = 'examguard-watermark';
+    var LOCKDOWN_STYLE_ID = 'examguard-lockdown-style';
     var STORAGE_PREFIX = 'examguard_penalty_';
     var ZWSP = '\u200B';
 
@@ -106,6 +107,7 @@
         wasFocused: false,
         hasUserInteracted: false,
         bootComplete: false,
+        bootFinished: false,
         unlockGraceUntil: 0,
         tabTakeoverTs: 0,
         penaltyuntil: cfg.penaltyuntil || 0,
@@ -578,6 +580,9 @@
         state.isUnloading = false;
         if (state.tabGuardInitialized && !state.isDuplicateTab && !state.tabLeaseTimer) {
             startTabLease();
+        }
+        if (state.bootComplete && state.bootFinished) {
+            checkHiddenAfterLoad();
         }
     }
 
@@ -1132,17 +1137,279 @@
     }
 
     /**
-     * Validate whether an anchor element is a legitimate internal Moodle quiz navigation link.
+     * Inject isolated Exam UI Lockdown CSS on non-preview attempt/summary pages.
      *
-     * Only allows same-tab links pointing to /mod/quiz/attempt.php or /mod/quiz/summary.php
-     * inside quiz navigation containers (#mod_quiz_navblock, .othernav) or marked as
-     * .qnbutton / .endtestlink. Arbitrary page links (navbar, logo, breadcrumb, links in
-     * question text, or target="_blank") are strictly rejected.
+     * Hides non-exam exit chrome (navbar links, breadcrumb, Back button, Course Index
+     * drawer, footer) while keeping Quiz Navigation drawer right, question buttons,
+     * quiz timer, #responseform, and Next/Previous/Finish controls fully visible.
+     */
+    function setupUiLockdown() {
+        if (cfg.preview) {
+            return;
+        }
+        if (document.getElementById(LOCKDOWN_STYLE_ID)) {
+            return;
+        }
+        var css = '.navbar .primary-navigation,'
+            + '.navbar .moremenu,'
+            + '.navbar .usernavigation,'
+            + '.navbar .navbar-brand,'
+            + '.navbar button.navbar-toggler,'
+            + '#page-navbar,'
+            + '.breadcrumb,'
+            + '.tertiary-navigation,'
+            + '.tertiary-navigation a[href*="/course/"],'
+            + '.tertiary-navigation a[href*="/mod/quiz/view.php"],'
+            + '.tertiary-navigation .back,'
+            + 'a.btn[href*="/course/view.php"],'
+            + 'a.btn[href*="/course/section.php"],'
+            + 'a.btn[href*="/mod/quiz/view.php"],'
+            + '#theme_boost-drawers-courseindex,'
+            + '.drawer-left,'
+            + '.drawer-left-toggle,'
+            + '[data-target="theme_boost-drawers-courseindex"],'
+            + '[aria-controls="theme_boost-drawers-courseindex"],'
+            + '#page-footer{'
+            + 'display:none !important;'
+            + 'visibility:hidden !important;'
+            + 'pointer-events:none !important;'
+            + '}';
+
+        state.internalmutation = true;
+        var styleEl = document.createElement('style');
+        styleEl.id = LOCKDOWN_STYLE_ID;
+        styleEl.type = 'text/css';
+        styleEl.appendChild(document.createTextNode(css));
+        var container = document.head || document.getElementsByTagName('head')[0] || document.documentElement;
+        if (container) {
+            container.appendChild(styleEl);
+        }
+        state.internalmutation = false;
+    }
+
+    /**
+     * Extract a query parameter value from a query string (pure ES5).
+     *
+     * @param {string} queryStr query string with or without leading '?'.
+     * @param {string} key parameter name.
+     * @return {string}
+     */
+    function parseQueryParam(queryStr, key) {
+        if (!queryStr) {
+            return '';
+        }
+        var clean = queryStr.charAt(0) === '?' ? queryStr.slice(1) : queryStr;
+        var parts = clean.split('&');
+        for (var i = 0; i < parts.length; i++) {
+            var kv = parts[i].split('=');
+            var k = '';
+            try {
+                k = decodeURIComponent(kv[0] || '');
+            } catch (e) {
+                k = kv[0] || '';
+            }
+            if (k === key) {
+                if (kv.length <= 1) {
+                    return '';
+                }
+                try {
+                    return decodeURIComponent(kv[1] || '');
+                } catch (e2) {
+                    return kv[1] || '';
+                }
+            }
+        }
+        return '';
+    }
+
+    /**
+     * Parse a quiz URL into normalised pathname, attempt, and page (default '0').
+     *
+     * @param {string} rawUrl URL or relative href.
+     * @return {Object} {pathname, attempt, page}
+     */
+    function parseQuizUrl(rawUrl) {
+        var input = String(rawUrl || '').trim();
+        var baseHref = (window.location && window.location.href) ? String(window.location.href) : '';
+        var pathname = '';
+        var search = '';
+
+        if (input === '' || input.charAt(0) === '#') {
+            input = baseHref;
+        }
+
+        if (typeof window.URL === 'function') {
+            try {
+                var parsed = baseHref ? new window.URL(input, baseHref) : new window.URL(input);
+                pathname = parsed.pathname || '';
+                search = parsed.search || '';
+            } catch (e) {
+                pathname = '';
+                search = '';
+            }
+        }
+
+        if (!pathname) {
+            var noHash = input.split('#')[0];
+            var qIdx = noHash.indexOf('?');
+            var pathPart = qIdx !== -1 ? noHash.slice(0, qIdx) : noHash;
+            search = qIdx !== -1 ? noHash.slice(qIdx) : '';
+            pathPart = pathPart.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\/]*/, '');
+            if (pathPart === '' && window.location && window.location.pathname) {
+                pathPart = String(window.location.pathname);
+            } else if (pathPart.charAt(0) !== '/') {
+                var basePath = (window.location && window.location.pathname) ? String(window.location.pathname) : '/';
+                var slashIdx = basePath.lastIndexOf('/');
+                var dir = slashIdx >= 0 ? basePath.slice(0, slashIdx + 1) : '/';
+                pathPart = dir + pathPart;
+            }
+            pathname = pathPart;
+        }
+
+        var attemptVal = parseQueryParam(search, 'attempt');
+        var pageVal = parseQueryParam(search, 'page');
+        if (pageVal === '') {
+            pageVal = '0';
+        }
+        return {
+            pathname: pathname,
+            attempt: attemptVal,
+            page: pageVal
+        };
+    }
+
+    /**
+     * True if a link points to the exact same quiz page (pathname + attempt + page) as
+     * window.location.href — i.e., an in-page scroll anchor (#question-...) that does not reload.
      *
      * @param {Element} link anchor element.
      * @return {boolean}
      */
-    function isQuizNavLink(link) {
+    function isSamePageQuizLink(link) {
+        if (!link) {
+            return false;
+        }
+        var href = (link.getAttribute('href') || '').trim();
+        if (!href || href === '#' || href.charAt(0) === '#') {
+            return true;
+        }
+        var target = parseQuizUrl(href);
+        var current = parseQuizUrl(window.location ? window.location.href : '');
+        var currentAttempt = current.attempt || String(cfg.attemptid || '');
+        if (target.pathname !== current.pathname) {
+            return false;
+        }
+        if (target.attempt !== '' && currentAttempt !== '' && target.attempt !== currentAttempt) {
+            return false;
+        }
+        return target.page === current.page;
+    }
+
+    /**
+     * True when target is inside a Quiz Navigation / Moodle drawer toggle control.
+     *
+     * Drawer toggles open/close the sidebar in-place without navigating and must NEVER
+     * call markNavigating() or set touchTapPendingUntil.
+     *
+     * @param {Element} target DOM element.
+     * @return {boolean}
+     */
+    function isDrawerToggleElement(target) {
+        if (!target || target === document) {
+            return false;
+        }
+        var drawerSel = '.drawer-toggles, .drawertoggle, [data-action="toggle-drawer"], '
+            + '[data-toggler="drawers"], .drawerheader .btn';
+        if (typeof target.closest === 'function') {
+            return !!target.closest(drawerSel);
+        }
+        var cur = target;
+        while (cur && cur !== document) {
+            var cls = typeof cur.className === 'string' ? cur.className : '';
+            var dataAction = (typeof cur.getAttribute === 'function') ? (cur.getAttribute('data-action') || '') : '';
+            var dataToggler = (typeof cur.getAttribute === 'function') ? (cur.getAttribute('data-toggler') || '') : '';
+            if (cls.indexOf('drawer-toggles') !== -1
+                    || cls.indexOf('drawertoggle') !== -1
+                    || dataAction === 'toggle-drawer'
+                    || dataToggler === 'drawers') {
+                return true;
+            }
+            if (cls.indexOf('btn') !== -1) {
+                var p = cur.parentNode;
+                while (p && p !== document) {
+                    if (typeof p.className === 'string' && p.className.indexOf('drawerheader') !== -1) {
+                        return true;
+                    }
+                    p = p.parentNode;
+                }
+            }
+            cur = cur.parentNode;
+        }
+        return false;
+    }
+
+    /**
+     * Find the closest enclosing anchor (<a>) element for an event target.
+     *
+     * @param {Element} target DOM element.
+     * @return {Element|null}
+     */
+    function findClosestAnchor(target) {
+        if (!target || target === document) {
+            return null;
+        }
+        if (typeof target.closest === 'function') {
+            return target.closest('a');
+        }
+        var cur = target;
+        while (cur && cur !== document) {
+            if (cur.nodeName && cur.nodeName.toLowerCase() === 'a') {
+                return cur;
+            }
+            cur = cur.parentNode;
+        }
+        return null;
+    }
+
+    /**
+     * True when an element sits inside locked-down non-exam exit chrome.
+     *
+     * @param {Element} el DOM element.
+     * @return {boolean}
+     */
+    function isInsideBlockedExitChrome(el) {
+        if (!el || el === document) {
+            return false;
+        }
+        var chromeSel = '.navbar, #page-navbar, .breadcrumb, .tertiary-navigation, '
+            + '#theme_boost-drawers-courseindex, .drawer-left, .drawer-left-toggle, #page-footer';
+        if (typeof el.closest === 'function') {
+            return !!el.closest(chromeSel);
+        }
+        var cur = el;
+        while (cur && cur !== document) {
+            var cid = cur.id || '';
+            var ccls = typeof cur.className === 'string' ? cur.className : '';
+            if (cid === 'page-navbar' || cid === 'theme_boost-drawers-courseindex' || cid === 'page-footer'
+                    || ccls.indexOf('navbar') !== -1
+                    || ccls.indexOf('breadcrumb') !== -1
+                    || ccls.indexOf('tertiary-navigation') !== -1
+                    || ccls.indexOf('drawer-left') !== -1) {
+                return true;
+            }
+            cur = cur.parentNode;
+        }
+        return false;
+    }
+
+    /**
+     * True when an anchor element is a legitimate internal quiz navigation link (whether
+     * same-page scroll anchor or cross-page pagination for this attempt).
+     *
+     * @param {Element} link anchor element.
+     * @return {boolean}
+     */
+    function isQuizNavAnchor(link) {
         if (!link || !link.nodeName || link.nodeName.toLowerCase() !== 'a') {
             return false;
         }
@@ -1152,8 +1419,34 @@
         }
         var href = (link.getAttribute('href') || '').trim();
         var lowerHref = href.toLowerCase();
-        if (!href || href === '#' || href.indexOf('#') === 0 || lowerHref.indexOf('javascript:') === 0) {
+        if (!href || lowerHref.indexOf('javascript:') === 0) {
             return false;
+        }
+        var inNavContainer = false;
+        if (typeof link.closest === 'function') {
+            inNavContainer = !!(link.closest('#mod_quiz_navblock, .othernav, .quizsummaryofattempt')
+                || link.closest('.qnbutton, .endtestlink'));
+        } else {
+            var cur = link;
+            while (cur && cur !== document) {
+                var cid = cur.id || '';
+                var ccls = typeof cur.className === 'string' ? cur.className : '';
+                if (cid === 'mod_quiz_navblock'
+                        || ccls.indexOf('othernav') !== -1
+                        || ccls.indexOf('quizsummaryofattempt') !== -1
+                        || ccls.indexOf('qnbutton') !== -1
+                        || ccls.indexOf('endtestlink') !== -1) {
+                    inNavContainer = true;
+                    break;
+                }
+                cur = cur.parentNode;
+            }
+        }
+        if (!inNavContainer) {
+            return false;
+        }
+        if (href === '#' || href.charAt(0) === '#') {
+            return true;
         }
         var isQuizUrl = lowerHref.indexOf('/mod/quiz/attempt.php') !== -1
             || lowerHref.indexOf('/mod/quiz/summary.php') !== -1
@@ -1162,33 +1455,82 @@
         if (!isQuizUrl) {
             return false;
         }
-        if (typeof link.closest === 'function') {
-            return !!(link.closest('#mod_quiz_navblock, .othernav')
-                || link.closest('.qnbutton, .endtestlink'));
+        var parsed = parseQuizUrl(href);
+        if (parsed.attempt !== '' && cfg.attemptid && String(parsed.attempt) !== String(cfg.attemptid)) {
+            return false;
         }
-        var cur = link;
-        while (cur && cur !== document) {
-            var cid = cur.id || '';
-            var ccls = typeof cur.className === 'string' ? cur.className : '';
-            if (cid === 'mod_quiz_navblock'
-                    || ccls.indexOf('othernav') !== -1
-                    || ccls.indexOf('qnbutton') !== -1
-                    || ccls.indexOf('endtestlink') !== -1) {
+        return true;
+    }
+
+    /**
+     * Validate whether an anchor element triggers a real cross-page Moodle quiz navigation.
+     *
+     * Same-page anchors (e.g. .qnbutton scrolling to #question-... on the current page) return
+     * false so they NEVER call markNavigating() or set NAV_MARKER_KEY.
+     *
+     * @param {Element} link anchor element.
+     * @return {boolean}
+     */
+    function isQuizNavLink(link) {
+        if (!isQuizNavAnchor(link)) {
+            return false;
+        }
+        if (isSamePageQuizLink(link)) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * True when clicking an anchor element is permitted during Exam UI Lockdown.
+     *
+     * Permits legitimate quiz navigation links and safe in-page question/editor/drawer controls
+     * (flag question, clear choice, editor toolbar, hash anchors outside exit chrome), while
+     * blocking all exit links (breadcrumb, navbar, Course Index, Back button, external links).
+     *
+     * @param {Element} link anchor element.
+     * @return {boolean}
+     */
+    function isAllowedExamAnchor(link) {
+        if (!link) {
+            return true;
+        }
+        if (isInsideBlockedExitChrome(link)) {
+            return false;
+        }
+        if (isQuizNavAnchor(link)) {
+            return true;
+        }
+        if (isDrawerToggleElement(link)) {
+            return true;
+        }
+        if (typeof link.closest === 'function') {
+            if (link.closest('.tox, .tox-tinymce, .editor_atto, .qflag, .questionflag, .qtype_multichoice_clearchoice')) {
                 return true;
             }
-            cur = cur.parentNode;
+        }
+        var href = (link.getAttribute('href') || '').trim();
+        var lowerHref = href.toLowerCase();
+        if (!href || href === '#' || href.charAt(0) === '#' || lowerHref.indexOf('javascript:') === 0) {
+            return true;
         }
         return false;
     }
 
     /**
-     * Find if an element or any of its ancestors is a legitimate Moodle quiz navigation target.
+     * Find if an element or any of its ancestors is a legitimate cross-page Moodle quiz navigation target.
+     *
+     * Drawer toggles and same-page .qnbutton anchors always return null so they never grant
+     * navigation grace or suppress violation detection.
      *
      * @param {Element} target clicked element.
      * @return {Element|null}
      */
     function findNavElement(target) {
         if (!target || target === document) {
+            return null;
+        }
+        if (isDrawerToggleElement(target)) {
             return null;
         }
         var btnSelector = '.mod_quiz-next-nav, .mod_quiz-prev-nav, '
@@ -2136,15 +2478,31 @@
             document.addEventListener('pointercancel', clearTouchTapPending, true);
         }
 
-        // Only plain left-click without modifiers on a legitimate quiz navigation element
-        // activates markNavigating(). Ctrl/Cmd/Shift/middle-click never grant navigation grace.
+        // Capture-phase click blocker + navigation detector:
+        // 1) Block clicks on any <a> outside legitimate quiz navigation/safe controls (non-preview).
+        // 2) Only plain left-click without modifiers on a legitimate cross-page quiz navigation
+        //    element activates markNavigating(). Drawer toggles and same-page anchors never do.
         document.addEventListener('click', function(event) {
             onUserActivityResetFocus(true);
             clearTouchTapPending();
+            var target = event ? event.target : null;
+            if (!cfg.preview && target) {
+                var clickedAnchor = findClosestAnchor(target);
+                if (clickedAnchor && !isAllowedExamAnchor(clickedAnchor)) {
+                    if (typeof event.preventDefault === 'function') {
+                        event.preventDefault();
+                    }
+                    if (typeof event.stopPropagation === 'function') {
+                        event.stopPropagation();
+                    }
+                    trace('blocked-link');
+                    return;
+                }
+            }
             var isPlainLeftClick = event
                 && (typeof event.button !== 'number' || event.button === 0)
                 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey;
-            if (isPlainLeftClick && findNavElement(event.target)) {
+            if (isPlainLeftClick && findNavElement(target)) {
                 markNavigating();
             }
         }, true);
@@ -2155,6 +2513,19 @@
                 return;
             }
             if (event.key === 'Enter' || event.keyCode === 13 || event.key === ' ' || event.keyCode === 32) {
+                if (!cfg.preview && event.target) {
+                    var keyAnchor = findClosestAnchor(event.target);
+                    if (keyAnchor && !isAllowedExamAnchor(keyAnchor)) {
+                        if (typeof event.preventDefault === 'function') {
+                            event.preventDefault();
+                        }
+                        if (typeof event.stopPropagation === 'function') {
+                            event.stopPropagation();
+                        }
+                        trace('blocked-key-link');
+                        return;
+                    }
+                }
                 if (findNavElement(event.target)) {
                     clearTouchTapPending();
                     markNavigating();
@@ -2694,7 +3065,8 @@
         var cur = node;
         while (cur && cur !== document) {
             var elId = cur.id || '';
-            if (elId === WATERMARK_ID || elId === OVERLAY_ID || elId === DUPLICATE_OVERLAY_ID) {
+            if (elId === WATERMARK_ID || elId === OVERLAY_ID || elId === DUPLICATE_OVERLAY_ID
+                    || elId === LOCKDOWN_STYLE_ID) {
                 return true;
             }
             cur = cur.parentNode;
@@ -2857,6 +3229,33 @@
     }
 
     /**
+     * Detect if the student switched tabs during a page navigation (e.g. clicked Next and
+     * immediately switched tabs before the new page finished loading).
+     *
+     * Once the new document is complete and navigation grace has ended, if visibilityState is
+     * still 'hidden' (and not already locked/duplicate/navigating), immediately report tabswitch.
+     */
+    function checkHiddenAfterLoad() {
+        if (!state.bootComplete || !state.bootFinished) {
+            return;
+        }
+        if (state.locked || state.isDuplicateTab || state.isNavigating || state.isUnloading) {
+            return;
+        }
+        if (isNavigationWindow()) {
+            var age = navMarkerAge();
+            var waitMs = Math.max(50, (NAV_GRACE_MS - age) + 50);
+            window.setTimeout(checkHiddenAfterLoad, waitMs);
+            return;
+        }
+        if (document.visibilityState === 'hidden') {
+            trace('hidden-after-load');
+            hideQuestions();
+            reportViolation('tabswitch');
+        }
+    }
+
+    /**
      * Finalise boot grace and clear the cross-page navigation marker ONLY once the
      * new document has reached readyState === 'complete'.
      */
@@ -2874,6 +3273,7 @@
         }
         clearNavMarker();
         trace('doc-complete');
+        checkHiddenAfterLoad();
     }
 
     /**
@@ -2910,6 +3310,7 @@
 
         document.body.className += (document.body.className ? ' ' : '') + 'examguard-active';
 
+        setupUiLockdown();
         setupBlockers();
         setupTraps();
         captureQuestions();
@@ -2955,6 +3356,11 @@
             }, 500);
 
             flushPending();
+        }
+
+        state.bootFinished = true;
+        if (state.bootComplete) {
+            checkHiddenAfterLoad();
         }
     }
 

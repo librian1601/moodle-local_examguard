@@ -62,6 +62,13 @@ class ajax_handler {
             $attemptid = optional_param('attemptid', 0, PARAM_INT);
             $cmid = optional_param('cmid', 0, PARAM_INT);
 
+            // Proctor-only endpoint: return the live rotating Re-entry Token for a quiz.
+            if ($action === 'proctortoken') {
+                $quizid = optional_param('quizid', 0, PARAM_INT);
+                $payload = self::get_proctor_token_payload($quizid, $cmid);
+                self::respond(200, $payload);
+            }
+
             if ($attemptid <= 0 || $action === '') {
                 throw new \moodle_exception('errorinvalidattempt', 'local_examguard');
             }
@@ -96,6 +103,7 @@ class ajax_handler {
                     'violationcount' => $state ? (int) $state->violationcount : 0,
                     'penaltyuntil'   => 0,
                     'frozenseconds'  => $state ? (int) $state->frozenseconds : 0,
+                    'tokenlocked'    => 0,
                 ];
                 self::respond(200, self::payload(
                     $action,
@@ -248,6 +256,80 @@ class ajax_handler {
     }
 
     /**
+     * Authorise a proctor/teacher and build the live rotating Re-entry Token JSON payload.
+     *
+     * Strictly requires local/examguard:viewreport or local/examguard:manage on the quiz
+     * module context; students are always rejected with required_capability_exception (HTTP 403).
+     *
+     * @param int $quizid quiz id (optional if $cmid is provided).
+     * @param int $cmid course module id (optional if $quizid is provided).
+     * @param int|null $now optional timestamp override for testing.
+     * @return array JSON-ready payload.
+     */
+    public static function get_proctor_token_payload(int $quizid, int $cmid = 0, ?int $now = null): array {
+        global $DB;
+
+        $course = null;
+        $cm = null;
+        $quiz = null;
+
+        if ($cmid > 0) {
+            list($course, $cm) = get_course_and_cm_from_cmid($cmid, 'quiz');
+            $quizid = (int) $cm->instance;
+            $quiz = $DB->get_record('quiz', ['id' => $quizid]);
+        } else if ($quizid > 0) {
+            $quiz = $DB->get_record('quiz', ['id' => $quizid]);
+            if ($quiz) {
+                $cm = get_coursemodule_from_instance('quiz', $quiz->id, $quiz->course, false, IGNORE_MISSING);
+                $course = $DB->get_record('course', ['id' => $quiz->course]);
+            }
+        }
+
+        if (!$quiz || !$cm || !$course) {
+            throw new \moodle_exception('errorinvalidattempt', 'local_examguard');
+        }
+
+        require_login($course, false, $cm, false, true);
+
+        $context = \context_module::instance($cm->id);
+        if (!has_capability('local/examguard:viewreport', $context)
+                && !has_capability('local/examguard:manage', $context)) {
+            require_capability('local/examguard:viewreport', $context);
+        }
+
+        \core\session\manager::write_close();
+
+        $globalenabled = penalty_manager::setting_bool('enabled', true);
+        $quizcfg = $globalenabled ? penalty_manager::get_quiz_config($quizid) : null;
+        $tokenenabled = ($quizcfg !== null) && (!isset($quizcfg->tokenenabled) || (int) $quizcfg->tokenenabled === 1);
+
+        if (!$tokenenabled) {
+            return [
+                'status'  => 'ok',
+                'action'  => 'proctortoken',
+                'enabled' => false,
+                'quizid'  => $quizid,
+            ];
+        }
+
+        $token = penalty_manager::get_active_quiz_token($quizid, $now);
+
+        return [
+            'status'    => 'ok',
+            'action'    => 'proctortoken',
+            'enabled'   => true,
+            'quizid'    => $quizid,
+            'cmid'      => (int) $cm->id,
+            'code'      => $token['code'],
+            'interval'  => $token['interval'],
+            'bucket'    => $token['bucket'],
+            'expiresat' => $token['expiresat'],
+            'remaining' => $token['remaining'],
+            'servernow' => $token['servernow'],
+        ];
+    }
+
+    /**
      * Build the JSON payload returned to the browser.
      *
      * @param string $action action name.
@@ -264,6 +346,7 @@ class ajax_handler {
         $penaltyuntil = $state ? (int) $state->penaltyuntil : 0;
         $remaining = ($state && !$finished) ? max(0, $penaltyuntil - $now) : 0;
         $activeuntil = ($remaining > 0) ? $penaltyuntil : 0;
+        $tokenlocked = ($state && !$finished && !empty($state->tokenlocked));
 
         return [
             'status' => 'ok',
@@ -278,6 +361,8 @@ class ajax_handler {
             'timelimit' => (int) $quiz->timelimit,
             'timeleft' => $timeleft,
             'locked' => $remaining > 0,
+            'tokenlocked' => $tokenlocked,
+            'finished' => $finished,
         ];
     }
 

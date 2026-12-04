@@ -108,7 +108,7 @@ class logs_table extends \table_sql {
             . ' u.firstname, u.lastname, u.firstnamephonetic, u.lastnamephonetic, u.middlename,'
             . ' u.alternatename, u.username, u.email,'
             . ' q.name AS quizname, c.fullname AS coursename,'
-            . ' p.frozenseconds, p.penaltyuntil AS statepenaltyuntil';
+            . ' p.frozenseconds, p.penaltyuntil AS statepenaltyuntil, p.tokenlocked AS statetokenlocked';
 
         $from = '{local_examguard_logs} l
                  JOIN {user} u ON u.id = l.userid
@@ -257,10 +257,22 @@ class logs_table extends \table_sql {
      */
     public function col_eventtype(\stdClass $row): string {
         $key = 'eventtype_' . $row->eventtype;
-        if (get_string_manager()->string_exists($key, 'local_examguard')) {
-            return get_string($key, 'local_examguard');
+        $label = get_string_manager()->string_exists($key, 'local_examguard')
+            ? get_string($key, 'local_examguard')
+            : get_string('eventtype_unknown', 'local_examguard');
+
+        if ($this->is_downloading()) {
+            return $label;
         }
-        return get_string('eventtype_unknown', 'local_examguard');
+
+        if ($row->eventtype === 'attemptleave') {
+            return \html_writer::span(s($label), 'badge badge-danger bg-danger text-white');
+        }
+        if ($row->eventtype === 'tokenunlock') {
+            return \html_writer::span(s($label), 'badge badge-success bg-success text-white');
+        }
+
+        return s($label);
     }
 
     /**
@@ -349,7 +361,7 @@ class logs_table extends \table_sql {
         if (!$this->canmanage || $this->is_downloading()) {
             return '';
         }
-        if ((int) $row->statepenaltyuntil <= time()) {
+        if ((int) $row->statepenaltyuntil <= time() && empty($row->statetokenlocked)) {
             return '';
         }
 

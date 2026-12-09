@@ -70,6 +70,19 @@ function local_examguard_extend_navigation_course($navigation, $course, $context
         new pix_icon('i/report', '')
     );
 
+    if (has_capability('local/examguard:viewreport', $context)
+            || has_capability('local/examguard:manage', $context)) {
+        $tokensurl = new moodle_url('/local/examguard/tokens.php', ['courseid' => $course->id]);
+        $navigation->add(
+            get_string('tokenmonitor_nav', 'local_examguard'),
+            $tokensurl,
+            navigation_node::TYPE_SETTING,
+            null,
+            'local_examguard_tokens',
+            new pix_icon('i/lock', '')
+        );
+    }
+
     if (has_capability('moodle/grade:viewall', $context)) {
         $exporturl = new moodle_url('/local/examguard/export_grades.php', ['courseid' => $course->id]);
         $navigation->add(

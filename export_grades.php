@@ -63,13 +63,15 @@ if ($restrictgroups) {
     $allowedgroupids = null;
 }
 
-// Form defaults (all quizzes checked, adjacent layout, total column enabled, frozen column disabled).
+// Form defaults (all quizzes checked, adjacent layout, total & duration columns enabled, frozen column disabled).
 $selecteditemids = array_values(array_map('intval', array_keys($quizitems)));
 $groupid = 0;
 $classfilter = '';
 $layout = \local_examguard\grade_exporter::LAYOUT_ADJACENT;
 $includetotal = 1;
 $includefrozen = 0;
+$includetokenduration = 1;
+$includetotaltokenduration = 1;
 
 // Handle Excel download strictly over POST + valid sesskey.
 if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
@@ -84,6 +86,8 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
         : \local_examguard\grade_exporter::LAYOUT_ADJACENT;
     $includetotal = optional_param('includetotal', 0, PARAM_BOOL);
     $includefrozen = optional_param('includefrozen', 0, PARAM_BOOL);
+    $includetokenduration = optional_param('includetokenduration', 0, PARAM_BOOL);
+    $includetotaltokenduration = optional_param('includetotaltokenduration', 0, PARAM_BOOL);
 
     $validitemids = array_values(array_intersect(
         array_map('intval', array_keys($quizitems)),
@@ -100,13 +104,15 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
         \core\notification::error(get_string('exportgrades_error_noitems', 'local_examguard'));
     } else {
         $exporter = new \local_examguard\grade_exporter($course, [
-            'itemids'         => $validitemids,
-            'groupid'         => $groupid,
-            'allowedgroupids' => $allowedgroupids,
-            'classfilter'     => $classfilter,
-            'layout'          => $layout,
-            'includetotal'    => (bool) $includetotal,
-            'includefrozen'   => (bool) $includefrozen,
+            'itemids'                   => $validitemids,
+            'groupid'                   => $groupid,
+            'allowedgroupids'           => $allowedgroupids,
+            'classfilter'               => $classfilter,
+            'layout'                    => $layout,
+            'includetotal'              => (bool) $includetotal,
+            'includefrozen'             => (bool) $includefrozen,
+            'includetokenduration'      => (bool) $includetokenduration,
+            'includetotaltokenduration' => (bool) $includetotaltokenduration,
         ]);
         $exporter->download();
         exit;
@@ -300,7 +306,7 @@ if (empty($quizitems)) {
     if ($includefrozen) {
         $frozenattrs['checked'] = 'checked';
     }
-    echo html_writer::start_div('form-check');
+    echo html_writer::start_div('form-check mb-1');
     echo html_writer::empty_tag('input', $frozenattrs);
     echo html_writer::label(
         get_string('exportgrades_includefrozen', 'local_examguard'),
@@ -309,6 +315,50 @@ if (empty($quizitems)) {
         ['class' => 'form-check-label']
     );
     echo html_writer::end_div();
+
+    $tokendurattrs = [
+        'type'  => 'checkbox',
+        'name'  => 'includetokenduration',
+        'value' => '1',
+        'id'    => 'examguard-include-tokenduration',
+        'class' => 'form-check-input',
+    ];
+    if ($includetokenduration) {
+        $tokendurattrs['checked'] = 'checked';
+    }
+    echo html_writer::start_div('form-check mb-1');
+    echo html_writer::empty_tag('input', $tokendurattrs);
+    echo html_writer::label(
+        get_string('exportgrades_includetokenduration', 'local_examguard'),
+        'examguard-include-tokenduration',
+        true,
+        ['class' => 'form-check-label']
+    );
+    echo html_writer::end_div();
+
+    $totaltokendurattrs = [
+        'type'  => 'checkbox',
+        'name'  => 'includetotaltokenduration',
+        'value' => '1',
+        'id'    => 'examguard-include-totaltokenduration',
+        'class' => 'form-check-input',
+    ];
+    if ($includetotaltokenduration) {
+        $totaltokendurattrs['checked'] = 'checked';
+    }
+    echo html_writer::start_div('form-check');
+    echo html_writer::empty_tag('input', $totaltokendurattrs);
+    echo html_writer::label(
+        get_string('exportgrades_includetotaltokenduration', 'local_examguard'),
+        'examguard-include-totaltokenduration',
+        true,
+        ['class' => 'form-check-label']
+    );
+    echo html_writer::end_div();
+    echo html_writer::div(
+        s(get_string('exportgrades_tokenduration_help', 'local_examguard')),
+        'form-text text-muted small mt-1'
+    );
     echo html_writer::end_div();
 
     // Primary Download button + Back to ExamGuard report link.

@@ -69,6 +69,22 @@ class ajax_handler {
                 self::respond(200, $payload);
             }
 
+            // Proctor-only batch endpoint: return all permitted active ExamGuard tokens.
+            if ($action === 'proctortokens') {
+                $courseid = optional_param('courseid', 0, PARAM_INT);
+                $courseids = self::parse_courseids_param();
+                $onlyongoing = (bool) optional_param('onlyongoing', 0, PARAM_BOOL);
+                $payload = self::get_proctor_tokens_payload($courseid, $onlyongoing, $courseids);
+                self::respond(200, $payload);
+            }
+
+            // Proctor-only manage endpoint: immediately rotate a single quiz's Re-entry Token.
+            if ($action === 'rotatetoken') {
+                $quizid = optional_param('quizid', 0, PARAM_INT);
+                $payload = self::rotate_proctor_token_payload($quizid, $cmid);
+                self::respond(200, $payload);
+            }
+
             if ($attemptid <= 0 || $action === '') {
                 throw new \moodle_exception('errorinvalidattempt', 'local_examguard');
             }
@@ -326,6 +342,162 @@ class ajax_handler {
             'expiresat' => $token['expiresat'],
             'remaining' => $token['remaining'],
             'servernow' => $token['servernow'],
+        ];
+    }
+
+    /**
+     * Safely parse optional 'courseids' request parameter (either CSV string or int array).
+     *
+     * @return int[] deduplicated positive course IDs.
+     */
+    protected static function parse_courseids_param(): array {
+        if (isset($_POST['courseids']) && is_array($_POST['courseids'])) {
+            $raw = optional_param_array('courseids', [], PARAM_INT);
+            return penalty_manager::normalise_course_ids($raw);
+        }
+        $csv = optional_param('courseids', '', PARAM_TEXT);
+        if ($csv === '') {
+            return [];
+        }
+        return penalty_manager::normalise_course_ids($csv);
+    }
+
+    /**
+     * Authorise a proctor/teacher and build the batch multi-quiz Live Token Monitor payload.
+     *
+     * Rejects unauthenticated users and users without any viewreport/manage access (e.g. students)
+     * with required_capability_exception (HTTP 403), ensuring zero token leakage.
+     *
+     * @param int $courseid optional single course filter (0 = all accessible courses).
+     * @param bool $onlyongoing when true, return only exams in the ongoing window or with active attempts.
+     * @param array $courseids optional array of course IDs to filter by.
+     * @param int|null $now optional timestamp override for testing.
+     * @return array JSON-ready payload.
+     */
+    public static function get_proctor_tokens_payload(int $courseid = 0, bool $onlyongoing = false,
+            array $courseids = [], ?int $now = null): array {
+        global $DB, $USER;
+
+        if ($courseid < 0) {
+            throw new \moodle_exception('errorinvalidattempt', 'local_examguard');
+        }
+
+        $cleancourseids = penalty_manager::normalise_course_ids($courseids);
+
+        if ($courseid > 0) {
+            $course = $DB->get_record('course', ['id' => $courseid], '*', IGNORE_MISSING);
+            if (!$course) {
+                throw new \moodle_exception('errorinvalidattempt', 'local_examguard');
+            }
+            require_login($course, false, null, false, true);
+            $context = \context_course::instance($courseid);
+            if (!has_capability('local/examguard:viewreport', $context)
+                    && !has_capability('local/examguard:manage', $context)) {
+                require_capability('local/examguard:viewreport', $context);
+            }
+        } else {
+            require_login(null, false, null, false, true);
+            $syscontext = \context_system::instance();
+            if (!penalty_manager::user_can_access_token_monitor((int) $USER->id, 0)) {
+                throw new \required_capability_exception(
+                    $syscontext,
+                    'local/examguard:viewreport',
+                    'nopermissions',
+                    ''
+                );
+            }
+        }
+
+        \core\session\manager::write_close();
+
+        $ts = $now ?? time();
+        $globalenabled = penalty_manager::setting_bool('enabled', true);
+        $quizzes = $globalenabled
+            ? penalty_manager::get_monitored_quizzes_with_tokens((int) $USER->id, $courseid, $onlyongoing, $cleancourseids, $ts)
+            : [];
+
+        return [
+            'status'      => 'ok',
+            'action'      => 'proctortokens',
+            'enabled'     => $globalenabled,
+            'courseid'    => $courseid,
+            'courseids'   => $cleancourseids,
+            'onlyongoing' => $onlyongoing,
+            'servertime'  => $ts,
+            'servernow'   => $ts,
+            'quizzes'     => $quizzes,
+        ];
+    }
+
+    /**
+     * Authorise a proctor with manage capability and rotate a single quiz's Re-entry Token immediately.
+     *
+     * Students and viewreport-only users are rejected with required_capability_exception (HTTP 403).
+     *
+     * @param int $quizid quiz id (optional if $cmid is provided).
+     * @param int $cmid course module id (optional if $quizid is provided).
+     * @param int|null $now optional timestamp override for testing.
+     * @return array JSON-ready payload containing the freshly rotated token.
+     */
+    public static function rotate_proctor_token_payload(int $quizid, int $cmid = 0, ?int $now = null): array {
+        global $DB;
+
+        $course = null;
+        $cm = null;
+        $quiz = null;
+
+        if ($cmid > 0) {
+            list($course, $cm) = get_course_and_cm_from_cmid($cmid, 'quiz');
+            if ($quizid > 0 && (int) $cm->instance !== $quizid) {
+                throw new \moodle_exception('errorinvalidattempt', 'local_examguard');
+            }
+            $quizid = (int) $cm->instance;
+            $quiz = $DB->get_record('quiz', ['id' => $quizid]);
+        } else if ($quizid > 0) {
+            $quiz = $DB->get_record('quiz', ['id' => $quizid]);
+            if ($quiz) {
+                $cm = get_coursemodule_from_instance('quiz', $quiz->id, $quiz->course, false, IGNORE_MISSING);
+                $course = $DB->get_record('course', ['id' => $quiz->course]);
+            }
+        }
+
+        if (!$quiz || !$cm || !$course) {
+            throw new \moodle_exception('errorinvalidattempt', 'local_examguard');
+        }
+
+        require_login($course, false, $cm, false, true);
+
+        $context = \context_module::instance($cm->id);
+        if (!has_capability('local/examguard:manage', $context)
+                && !has_capability('moodle/site:config', \context_system::instance())) {
+            require_capability('local/examguard:manage', $context);
+        }
+
+        \core\session\manager::write_close();
+
+        $globalenabled = penalty_manager::setting_bool('enabled', true);
+        $quizcfg = $globalenabled ? penalty_manager::get_quiz_config($quizid) : null;
+        $tokenenabled = ($quizcfg !== null) && (!isset($quizcfg->tokenenabled) || (int) $quizcfg->tokenenabled === 1);
+        if (!$tokenenabled) {
+            throw new \moodle_exception('errorinvalidattempt', 'local_examguard');
+        }
+
+        penalty_manager::rotate_quiz_token_secret($quizid);
+        $token = penalty_manager::get_active_quiz_token($quizid, $now);
+
+        return [
+            'status'     => 'ok',
+            'action'     => 'rotatetoken',
+            'enabled'    => true,
+            'quizid'     => $quizid,
+            'cmid'       => (int) $cm->id,
+            'code'       => $token['code'],
+            'interval'   => $token['interval'],
+            'bucket'     => $token['bucket'],
+            'expiresat'  => $token['expiresat'],
+            'remaining'  => $token['remaining'],
+            'servernow'  => $token['servernow'],
+            'servertime' => $token['servernow'],
         ];
     }
 

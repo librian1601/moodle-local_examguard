@@ -1,8 +1,8 @@
 # ExamGuard (`local_examguard`)
 
-**Version:** 1.2.2 | **Compatibility:** Moodle 4.4 – 4.5 | **License:** GNU GPL v3.0 or later
+**Version:** 1.3.5 | **Compatibility:** Moodle 4.4 – 4.5 | **License:** GNU GPL v3.0 or later
 
-ExamGuard is a server-enforced anti-cheating and proctoring monitor for Moodle quiz attempts. It activates strictly on `/mod/quiz/attempt.php` for quizzes where ExamGuard is enabled, and ships as plain PHP, CSS, and vanilla ES5 JavaScript — no Node/Grunt build step is required.
+ExamGuard is a server-enforced anti-cheating, rotating re-entry token, and proctoring monitor for Moodle quiz attempts. It activates strictly for quizzes where ExamGuard is enabled, and ships as plain PHP, CSS, and vanilla ES5 JavaScript — no Node/Grunt build step is required.
 
 ---
 
@@ -34,11 +34,16 @@ ExamGuard is a server-enforced anti-cheating and proctoring monitor for Moodle q
 ### 5. Independent Per-Quiz Language
 - Configure student-facing warnings, lock overlays, countdown labels, DOM swap placeholders, and duplicate-tab prompts independently per quiz: **Bahasa Indonesia (`id`)**, **English (`en`)**, or **Follow Moodle language (`auto`)** — works even when the Indonesian language pack is not installed in `moodledata/lang/`.
 
-### 6. Proctor Dashboard & Quiz Secondary Navigation
+### 6. Rotating Re-entry Token & Server-Side Escape Guard
+- **Deterministic Rotating Tokens (Zero Cron):** Generates a 6-character safe-alphabet Re-entry Token per quiz using HMAC-SHA256 (`tokeninterval`, default `300s` / 5 minutes, minimum `60s`) with a 20-second boundary grace window, ensuring identical codes across load-balanced nodes and instant manual invalidation on rotation.
+- **Server-Side Escape Guard & Logout Lock:** Detects when a student leaves an active exam page via browser Back, URL bar, breadcrumb, tab close/reopen, or mid-exam logout (`user_loggedout` observer) while ignoring non-document/AJAX/prefetch requests, locking the attempt behind `/local/examguard/token.php` (`attemptleave`).
+- **Student Token Gate (`token.php`):** Enforces session-scoped brute-force rate limiting (5 failed tries per 60s → 30s cooldown), displays a live server-anchored away-duration warning (`#examguard-away-timer` in `MM:SS`), and automatically resumes the exam if an invigilator resets the lock.
+
+### 7. Proctor Dashboard, Live Token Monitor & Excel Export
 - **Direct Quiz Tab:** Automatically adds an **ExamGuard** tab in Moodle 4.5 quiz secondary navigation (`Quiz | Settings | Questions | Results | Question bank | ExamGuard`) whenever ExamGuard is enabled on the quiz or historical logs exist (hidden from students).
-- **Active Locks Panel ("Currently Locked Students"):** Displays a live count badge, real-time remaining countdowns, fast search (name, username, email, ID number), and one-click **Reset Penalty** (per-student or bulk).
-- **Auto-Unlock with Full Audit Trail:** A 6-second heartbeat automatically unlocks the student's screen and restores questions after a proctor reset while preserving `violationcount`, `frozenseconds`, and logging a `manualreset` audit entry.
-- **Exportable Violation History:** Filterable, sortable log table supporting CSV/Excel downloads.
+- **Centralized Live Token Monitor (`/local/examguard/tokens.php`):** Lets authorised proctors monitor and rotate active tokens across multiple concurrent quizzes from one responsive screen (1–3 columns), featuring multi-course checkbox filtering (`?courseids=1,2,3` + per-user/site `localStorage` persistence), instant client-side quiz search, ongoing-window filter, live locked/in-progress counters, and a high-contrast **Projector / Fullscreen Mode**.
+- **Active Locks Panel & Leave/Token Duration:** Displays a live count badge, real-time penalty countdowns, server-timestamp leave/token-lock duration (`attemptleave` → `tokenunlock` / proctor reset or active live timer), fast search, and one-click **Reset Penalty** (individual or bulk) with full `manualreset` audit trails.
+- **Bulk Excel Grade & Violation Exporter (`/local/examguard/export_grades.php`):** Exports `.xlsx` workbooks combining quiz grades, ExamGuard violation counts, optional frozen seconds, and optional per-quiz/total leave & token-lock durations (`write_number` for participants, `'-'` for non-participants), supporting adjacent/grouped layouts, Moodle groups, and class (`lastname`) filters without N+1 queries.
 
 ---
 
@@ -80,6 +85,8 @@ ExamGuard is a server-enforced anti-cheating and proctoring monitor for Moodle q
 | `freezetimer` | On (`1`) | Pause/extend timed quiz countdown during penalties. |
 | `freezetimermax` | `600` | Default max cumulative frozen seconds per attempt (`0` = unlimited). |
 | `headlock` | On (`1`) | Hide quiz content before JS loads when reloading a locked attempt. |
+| `tokenenabled` | On (`1`) | Default toggle requiring a rotating Re-entry Token when leaving an active exam page. |
+| `tokeninterval` | `300` | Default Re-entry Token rotation interval in seconds (minimum `60`). |
 | `trapenabled` / `traptext` | On | Inject hidden adversarial AI prompt traps inside `.qtext`. |
 | `zwspenabled` | On (`1`) | Obfuscate question text with zero-width spaces. |
 | `blockcopy` | On (`1`) | Block copy, cut, paste, drag, selection, and right-click. |
@@ -98,15 +105,17 @@ ExamGuard is a server-enforced anti-cheating and proctoring monitor for Moodle q
 | `examguard_freezetimermax` | `600` | Max frozen seconds per attempt (`0` = unlimited). |
 | `examguard_watermark` | Global (`1`) | Show or hide the traceable watermark for this quiz. |
 | `examguard_lang` | Global (`id`) | Display language for student alerts/overlays (`id`, `en`, `auto`). |
+| `examguard_tokenenabled` | Global (`1`) | Require rotating Re-entry Token when leaving the exam page in this quiz. |
+| `examguard_tokeninterval` | Global (`300`) | Re-entry Token rotation interval in seconds (`>= 60`) for this quiz. |
 
 ---
 
 ## Proctor Dashboard & Capabilities
 
-Proctors and administrators can open the dashboard from three scopes:
+Proctors and administrators can open the dashboard and tools from multiple scopes:
 - **Quiz level:** **ExamGuard** tab inside the quiz's secondary navigation (`/local/examguard/index.php?cmid=<id>`).
-- **Course level:** Course administration > **ExamGuard violation report** (`/local/examguard/index.php?courseid=<id>`).
-- **Site level:** Site administration > Plugins > Local plugins > **ExamGuard violation report** (`/local/examguard/index.php`).
+- **Course level:** Course administration > **ExamGuard violation report** (`/local/examguard/index.php?courseid=<id>`), **Live Token Monitor** (`/local/examguard/tokens.php?courseid=<id>`), and **ExamGuard grade & violation export** (`/local/examguard/export_grades.php?courseid=<id>`).
+- **Site / Multi-course level:** Site administration > Plugins > Local plugins > **ExamGuard violation report** (`/local/examguard/index.php`) and **Live Token Monitor** (`/local/examguard/tokens.php`, with optional `?courseids=1,2,3`).
 
 | Capability | Context | Default Roles | Purpose |
 |---|---|---|---|
@@ -118,13 +127,16 @@ Proctors and administrators can open the dashboard from three scopes:
 
 ## Architecture
 
-1. **`db/hooks.php` & `classes/hook_listener.php`** — Registers Moodle 4.4+ hooks (`before_http_headers` to promote the quiz secondary navigation tab; `before_standard_head_html_generation` and `before_footer_html_generation` to inject `headlock` CSS, localized JSON config, and `js/guard.js`). Legacy callbacks in `lib.php` remain for compatibility.
-2. **`js/guard.js`** — Self-contained vanilla ES5 client monitor managing focus/visibility detection, DOM Question Swapping, Single-Tab Guard, anti-tamper overlay enforcement, 6-second heartbeat sync, and watermark rendering.
-3. **`ajax.php` & `classes/ajax_handler.php`** — Authenticated JSON endpoint validating `POST`, `sesskey`, attempt ownership, and capabilities before delegating to `penalty_manager`.
-4. **`classes/penalty_manager.php`** — Transactional server-side engine enforcing Lock-Pause, `maxpenaltyseconds` hard cap, freeze-timer shifts (`quiz_attempts.timestart`), active lock queries, and audit-preserving resets (`manualreset`).
-5. **`classes/lang_helper.php`** — Direct string loader enabling per-quiz `id`/`en`/`auto` switching without requiring Moodle language packs.
-6. **`index.php` & `classes/table/logs_table.php`** — Multi-scope proctor dashboard with live Active Locks panel and downloadable history table.
-7. **`classes/task/cleanup_logs.php`** — Daily scheduled task removing expired logs, stale penalty states, and `user_preferences` mirrors.
+1. **`db/hooks.php`, `classes/hook_listener.php` & `classes/observer.php`** — Registers Moodle 4.4+ hooks (`before_http_headers` for server-side Escape Guard and quiz secondary navigation tab promotion; `before_standard_head_html_generation` and `before_footer_html_generation` for `headlock` CSS, Exam UI lockdown, localized JSON config, and `js/guard.js`) plus `user_loggedout` and `course_module_deleted` observers. Legacy callbacks in `lib.php` remain for compatibility.
+2. **`js/guard.js`** — Self-contained vanilla ES5 client monitor managing focus/visibility detection, DocumentFragment DOM Question Swapping, Single-Tab Guard, anti-tamper overlay enforcement, 6-second heartbeat sync, and watermark rendering.
+3. **`ajax.php` & `classes/ajax_handler.php`** — `READ_ONLY_SESSION` authenticated JSON endpoint validating `POST`, `sesskey`, attempt ownership, and capabilities for student actions (`violation`, `heartbeat`, `status`, `pageload`, `devtools`) and proctor token endpoints (`proctortoken`, `proctortokens`, `rotatetoken`).
+4. **`classes/penalty_manager.php`** — Transactional server-side engine enforcing distributed locks, Lock-Pause, `maxpenaltyseconds` hard cap, freeze-timer shifts (`quiz_attempts.timestart`), HMAC-SHA256 rotating Re-entry Tokens, multi-quiz token monitoring with per-quiz capability checks, zero-N+1 leave/token-lock duration calculators, and audit-preserving resets (`manualreset`).
+5. **`token.php`** — Student Re-entry Token gate with brute-force rate limiting, server-anchored live away-duration alert (`#examguard-away-timer`), and automatic unlock polling.
+6. **`tokens.php`** — Centralized multi-quiz Live Token Monitor with searchable multi-course selection popover, `localStorage` persistence, instant AJAX token rotation, and Projector / Fullscreen mode.
+7. **`classes/lang_helper.php`** — Direct string loader enabling per-quiz `id`/`en`/`auto` switching without requiring Moodle language packs.
+8. **`index.php` & `classes/table/logs_table.php`** — Multi-scope proctor dashboard with live Re-entry Token card, Active Locks panel, leave/token-lock duration column, and downloadable history table.
+9. **`export_grades.php` & `classes/grade_exporter.php`** — Bulk `.xlsx` exporter combining quiz grades, violation totals, frozen seconds, and leave/token-lock durations without N+1 queries.
+10. **`classes/task/cleanup_logs.php`** — Daily scheduled task removing expired logs, stale penalty states, and `user_preferences` mirrors.
 
 ---
 
@@ -155,6 +167,34 @@ Proctors and administrators can open the dashboard from three scopes:
 ---
 
 ## Changelog
+
+### v1.3.5 (Build: 20261204)
+- **Live Student Away-Duration Timer (`token.php`):** Added `penalty_manager::get_active_token_lock_since()` resolving lock start time with deterministic priority (`MAX(timecreated)` of `attemptleave` logs → `local_examguard_penalty.tokenlocktime` → `time()` fallback).
+- **Student Token Gate Warning Banner:** Added a responsive localized warning banner (`tokengate_away_warning` in EN & ID) showing `<span id="examguard-away-timer">MM:SS</span>` updated every 1 second via vanilla ES5 using server-time offset without extra server requests or leaking sensitive internal data.
+
+### v1.3.4 (Build: 20261204)
+- **Server-Side Leave & Token-Lock Duration Engine (`classes/penalty_manager.php`):** Added bulk zero-N+1 duration helpers (`get_token_lock_durations_for_attempts()`, `get_attempt_token_lock_duration()`, `get_token_lock_durations_by_user_quiz()`, `format_duration_seconds()`) pairing chronological `attemptleave` → `tokenunlock` (and token-clearing `manualreset`) timestamps, or calculating elapsed time up to `time()` when still `tokenlocked = 1` (with safe fallback from empty `tokenlocktime` to `attemptleave.timecreated` and clamping to `>= 0`).
+- **Recap Dashboard Duration Column (`index.php` & `classes/table/logs_table.php`):** Added the **Leave / Token duration** column (`120 dtk (02:00)` / `0 dtk`) with server-timestamp estimation tooltips, a live elapsed counter in the Active Locks panel, and zero-N+1 page preloading via `logs_table::query_db()`.
+- **Excel Export Duration Columns (`export_grades.php` & `classes/grade_exporter.php`):** Added checkboxes for per-quiz and cross-quiz total leave/token-lock duration (seconds) across both `adjacent` and `grouped` layouts, outputting numeric seconds (`write_number`) for participants and `'-'` for non-participants with 100% EN/ID language parity.
+
+### v1.3.3 (Build: 20261204)
+- **Multi-Course Filter in Live Token Monitor (`tokens.php`):** Replaced the single-course dropdown with a searchable **"Filter Courses" / "Pilih Mata Pelajaran"** checkbox popover featuring **Select All**, **Clear All**, **Apply**, and **Reset Filter** actions, live selected-course count indicators, and a dedicated empty state with quick recovery buttons when 0 courses are selected.
+- **Persistence & URL Support:** Persisted course selections in `localStorage` under a site- and user-isolated key and added `?courseids=1,2,3` URL query support.
+- **Backend Multi-Course Filtering (`penalty_manager.php` & `ajax_handler.php`):** Extended `get_monitored_quizzes_with_tokens()` and AJAX action `proctortokens` to accept validated `courseids` arrays/CSV alongside single `courseid` while preserving strict per-quiz capability isolation.
+
+### v1.3.2 (Build: 20261204)
+- **Centralized Live Token Monitor (`/local/examguard/tokens.php`):** Added a unified proctor screen to monitor and rotate rotating Re-entry Tokens across multiple concurrent exams without opening multiple tabs, featuring a responsive 1–3 column card grid, course filter, instant client-side quiz search, ongoing exam window toggle, live locked/active attempt badges, visual progress bars, server-offset countdowns, 25-second anti-overlap batch sync, and high-contrast **Projector / Fullscreen Mode**.
+- **Batch & Instant Rotation Backend (`penalty_manager.php` & `ajax_handler.php`):** Added `get_monitored_quizzes_with_tokens()`, `user_can_access_token_monitor()`, and authenticated AJAX actions `proctortokens` and `rotatetoken` enforcing strict per-quiz `viewreport`/`manage` permissions (HTTP 403 for students and non-`manage` users).
+- **Navigation Integration (`index.php` & `lib.php`):** Added a **Monitor All Active Tokens** header button on the ExamGuard report page and a **Live Token Monitor** link in Course Administration navigation.
+
+### v1.3.1 (Build: 20261204)
+- **5-Minute Rotating Re-entry Token System:** Added deterministic HMAC-SHA256 6-character safe-alphabet tokens (`tokenenabled`, `tokeninterval`, `tokensecret`, `tokenlocked`, `tokenlocktime`, 20-second boundary grace window, cluster-safe secret locks) with the student token gate (`/local/examguard/token.php`, brute-force rate limiting, 5-second auto-unlock polling) and proctor live token card with instant manual rotation on `index.php` and `ajax_handler.php` (`proctortoken`).
+- **Server-Side Escape Guard & Logout Lock:** Added `before_http_headers` escape detection with non-document/AJAX/prefetch request filtering (`Sec-Fetch-*`, `Sec-Purpose`, static assets) plus `user_loggedout` observer locking so students leaving an active exam page or logging out mid-exam are locked immediately (`attemptleave`) without snowballing.
+- **Exam UI Lockdown & Quiz Navigation Hardening:** Locked down distracting Moodle chrome during active attempts, hardened quiz navigation detection in `js/guard.js`, and updated Moodle 2 backup/restore and Privacy API metadata for token fields.
+
+### v1.2.3 (Build: 20261202)
+- **Per-Course Excel Grade & Violation Exporter (`export_grades.php` & `classes/grade_exporter.php`):** Added bulk zero-N+1 `.xlsx` export combining Moodle quiz grades with ExamGuard violation counts and optional frozen timer seconds, supporting `adjacent` and `grouped` column layouts, Moodle course groups (`SEPARATEGROUPS` aware), optional class (`lastname`) partial filter, Excel formula-injection sanitization, and dual capability checks (`local/examguard:viewreport`/`manage` + `moodle/grade:viewall`).
+- **Report Table Sorting Hardening (`classes/table/logs_table.php`):** Added explicit `get_sql_sort()` table-qualified column mapping to prevent cross-DB SQL ambiguity across MySQL, MariaDB, and PostgreSQL.
 
 ### v1.2.2 (Build: 20261202)
 - **Multi-Node Load Balancer & Concurrency Hardening:** Added `READ_ONLY_SESSION` + early `\core\session\manager::write_close()` in `ajax.php`/`ajax_handler.php` so ExamGuard requests never block `processattempt.php` or quiz autosave; wrapped `record_violation()` and `reset_attempt_penalty()` in Moodle distributed per-attempt locks (`\core\lock\lock_config`) with proper delegated transaction rollback; added hot-query database indexes (`quizid_timecreated`, `courseid_timecreated`, `quizid_penaltyuntil`, `courseid_penaltyuntil`, `timemodified`).

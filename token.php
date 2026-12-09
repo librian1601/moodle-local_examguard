@@ -171,13 +171,22 @@ $studentinfo = (object) [
 $ajaxurl = (new moodle_url('/local/examguard/ajax.php'))->out(false);
 $isratelimited = ($blockeduntil > $now);
 
+$rendernow = time();
+$since = penalty_manager::get_active_token_lock_since($attemptid, (int) $USER->id, $state, $rendernow);
+$elapsed = max(0, $rendernow - $since);
+$initialaway = sprintf('%02d:%02d', intdiv($elapsed, 60), $elapsed % 60);
+
 echo $OUTPUT->header();
 
 // Hide residual chrome if theme ignores secure layout elements.
 echo html_writer::tag(
     'style',
     '#page-navbar,.breadcrumb,.drawer-left,.drawer-left-toggle,#theme_boost-drawers-courseindex,#page-footer{display:none !important;}'
-    . '.examguard-tokengate-wrap{max-width:560px;margin:24px auto;}'
+    . '.examguard-tokengate-wrap{max-width:560px;margin:24px auto;padding:0 12px;box-sizing:border-box;}'
+    . '.examguard-tokengate-away{background:#fff3cd;border:1px solid #ffe69c;border-left:4px solid #f59e0b;'
+    . 'color:#664d03;border-radius:6px;padding:12px 14px;font-size:0.95rem;line-height:1.45;}'
+    . '#examguard-away-timer{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;'
+    . 'font-variant-numeric:tabular-nums;font-weight:700;font-size:1.05em;color:#b45309;}'
     . '.examguard-tokengate-input{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;'
     . 'font-size:28px;font-weight:700;letter-spacing:8px;text-transform:uppercase;text-align:center;}'
 );
@@ -196,6 +205,20 @@ echo html_writer::start_div('alert alert-light border small mb-3');
 echo html_writer::div(s(lang_helper::get_string('tokengate_student', $quizlang, $studentinfo)), 'fw-bold font-weight-bold');
 echo html_writer::div(s(lang_helper::get_string('tokengate_violations', $quizlang, $violationcount)), 'text-danger mt-1');
 echo html_writer::end_div();
+
+$awaytimerspan = html_writer::span(
+    $initialaway,
+    '',
+    [
+        'id'         => 'examguard-away-timer',
+        'data-since' => $since,
+    ]
+);
+echo html_writer::div(
+    lang_helper::get_string('tokengate_away_warning', $quizlang, $awaytimerspan),
+    'examguard-tokengate-away mb-3',
+    ['role' => 'status', 'aria-live' => 'off']
+);
 
 if ($errormessage !== '') {
     echo html_writer::div(s($errormessage), 'alert alert-danger', ['role' => 'alert']);
@@ -257,8 +280,9 @@ echo html_writer::end_div(); // card-body.
 echo html_writer::end_div(); // card.
 echo html_writer::end_div(); // wrap.
 
-// Lightweight vanilla ES5 polling every 5 seconds: if proctor clicks Reset Penalty,
-// redirect back to attempt.php automatically without requiring manual token entry.
+// Lightweight vanilla ES5 runtime:
+// 1) Updates #examguard-away-timer every 1 second from server-anchored lock epoch (zero extra requests).
+// 2) Polls status every 5 seconds so proctor Reset Penalty resumes the exam automatically.
 $pollcfg = json_encode([
     'ajaxurl'    => $ajaxurl,
     'sesskey'    => sesskey(),
@@ -266,12 +290,28 @@ $pollcfg = json_encode([
     'cmid'       => $cmid,
     'attempturl' => $attempturl->out(false),
     'viewurl'    => $quizviewurl->out(false),
+    'since'      => $since,
+    'servernow'  => $rendernow,
 ], JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
 
 $polljs = "(function(){"
     . "var cfg=" . $pollcfg . ";"
     . "var inp=document.getElementById('examguard-tokencode');"
     . "if(inp){inp.addEventListener('input',function(){this.value=this.value.toUpperCase().replace(/[^A-Z0-9]/g,'');});}"
+    . "var awayEl=document.getElementById('examguard-away-timer');"
+    . "var sinceEpoch=parseInt(cfg.since,10)||0;"
+    . "var nowMs=Date.now?Date.now():new Date().getTime();"
+    . "var srvOffset=(parseInt(cfg.servernow,10)||0)-Math.floor(nowMs/1000);"
+    . "function pad2(n){return n<10?'0'+n:String(n);}"
+    . "function updateAwayTimer(){"
+    . "if(!awayEl||sinceEpoch<=0){return;}"
+    . "var curSec=((Date.now?Date.now():new Date().getTime())/1000)+srvOffset;"
+    . "var elapsed=Math.max(0,Math.floor(curSec-sinceEpoch));"
+    . "var mins=Math.floor(elapsed/60);"
+    . "var secs=elapsed%60;"
+    . "awayEl.textContent=pad2(mins)+':'+pad2(secs);"
+    . "}"
+    . "if(awayEl&&sinceEpoch>0){updateAwayTimer();window.setInterval(updateAwayTimer,1000);}"
     . "var inflight=false;"
     . "function poll(){"
     . "if(inflight){return;}"

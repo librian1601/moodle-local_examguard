@@ -40,6 +40,12 @@ class logs_table extends \table_sql {
     /** @var bool whether the current user may unlock penalties. */
     protected $canmanage;
 
+    /** @var array Preloaded token-lock durations keyed by by_attempt and by_log. */
+    protected $lockdurations = ['by_attempt' => [], 'by_log' => []];
+
+    /** @var int Server timestamp snapshot for consistent active-lock calculations across rows. */
+    protected $now;
+
     /**
      * Constructor.
      *
@@ -52,6 +58,7 @@ class logs_table extends \table_sql {
 
         $this->filters = $filters;
         $this->canmanage = $canmanage;
+        $this->now = time();
 
         $download = optional_param('download', '', PARAM_ALPHA);
         if ($download !== '') {
@@ -63,11 +70,22 @@ class logs_table extends \table_sql {
         $this->show_download_buttons_at([TABLE_P_BOTTOM]);
 
         $columns = ['student', 'username', 'quiz', 'course', 'violations', 'eventtype',
-            'penaltyuntil', 'frozen', 'ipaddress', 'useragent', 'timecreated'];
+            'penaltyuntil', 'frozen', 'tokenduration', 'ipaddress', 'useragent', 'timecreated'];
         if ($canmanage) {
             $columns[] = 'actions';
         }
         $this->define_columns($columns);
+
+        $tokendurationheader = $this->is_downloading()
+            ? get_string('th_tokenduration', 'local_examguard')
+            : \html_writer::span(
+                s(get_string('th_tokenduration', 'local_examguard')) . ' &#9432;',
+                '',
+                [
+                    'title' => get_string('tokenduration_tooltip', 'local_examguard'),
+                    'style' => 'cursor:help;border-bottom:1px dotted currentColor;',
+                ]
+            );
 
         $headers = [
             get_string('th_student', 'local_examguard'),
@@ -78,6 +96,7 @@ class logs_table extends \table_sql {
             get_string('th_eventtype', 'local_examguard'),
             get_string('th_penaltyuntil', 'local_examguard'),
             get_string('th_frozen', 'local_examguard'),
+            $tokendurationheader,
             get_string('th_ip', 'local_examguard'),
             get_string('th_useragent', 'local_examguard'),
             get_string('th_timecreated', 'local_examguard'),
@@ -94,6 +113,7 @@ class logs_table extends \table_sql {
         $this->no_sorting('course');
         $this->no_sorting('eventtype');
         $this->no_sorting('frozen');
+        $this->no_sorting('tokenduration');
         $this->no_sorting('ipaddress');
         $this->no_sorting('useragent');
         if ($canmanage) {
@@ -108,7 +128,8 @@ class logs_table extends \table_sql {
             . ' u.firstname, u.lastname, u.firstnamephonetic, u.lastnamephonetic, u.middlename,'
             . ' u.alternatename, u.username, u.email,'
             . ' q.name AS quizname, c.fullname AS coursename,'
-            . ' p.frozenseconds, p.penaltyuntil AS statepenaltyuntil, p.tokenlocked AS statetokenlocked';
+            . ' p.frozenseconds, p.penaltyuntil AS statepenaltyuntil,'
+            . ' p.tokenlocked AS statetokenlocked, p.tokenlocktime AS statetokenlocktime';
 
         $from = '{local_examguard_logs} l
                  JOIN {user} u ON u.id = l.userid
@@ -120,6 +141,40 @@ class logs_table extends \table_sql {
 
         $this->set_sql($fields, $from, $where, $params);
         $this->set_count_sql('SELECT COUNT(l.id) FROM ' . $from . ' WHERE ' . $where, $params);
+    }
+
+    /**
+     * Query table rows and batch-preload token-lock durations for the visible page (zero N+1).
+     *
+     * @param int $pagesize number of rows per page.
+     * @param bool $useinitialsbar whether to apply initials filtering.
+     * @return void
+     */
+    public function query_db($pagesize, $useinitialsbar = true) {
+        parent::query_db($pagesize, $useinitialsbar);
+        $this->preload_token_lock_durations();
+    }
+
+    /**
+     * Batch-preload page-leave / token-lock durations for all attempts in $this->rawdata.
+     *
+     * @return void
+     */
+    protected function preload_token_lock_durations(): void {
+        if (empty($this->rawdata)) {
+            $this->lockdurations = ['by_attempt' => [], 'by_log' => []];
+            return;
+        }
+        $attemptids = [];
+        foreach ($this->rawdata as $row) {
+            if (!empty($row->attemptid)) {
+                $attemptids[] = (int) $row->attemptid;
+            }
+        }
+        $this->lockdurations = \local_examguard\penalty_manager::get_token_lock_durations_for_attempts(
+            $attemptids,
+            $this->now
+        );
     }
 
     /**
@@ -314,6 +369,57 @@ class logs_table extends \table_sql {
             return '-';
         }
         return $this->is_downloading() ? (string) $frozen : format_time($frozen);
+    }
+
+    /**
+     * Page-leave / Re-entry Token lock duration column (server-timestamp estimate).
+     *
+     * @param \stdClass $row table row.
+     * @return string
+     */
+    public function col_tokenduration(\stdClass $row): string {
+        $logid = (int) $row->id;
+        $entry = $this->lockdurations['by_log'][$logid] ?? null;
+
+        // Safe fallback for an attemptleave row if not mapped in preloaded cache.
+        if ($entry === null && (string) $row->eventtype === \local_examguard\penalty_manager::EVENT_ATTEMPTLEAVE) {
+            if (!empty($row->statetokenlocked)) {
+                $start = !empty($row->statetokenlocktime)
+                    ? (int) $row->statetokenlocktime
+                    : (int) $row->timecreated;
+                $secs = ($start > 0) ? max(0, $this->now - $start) : 0;
+                $entry = ['seconds' => $secs, 'active' => true];
+            } else {
+                $entry = ['seconds' => 0, 'active' => false];
+            }
+        }
+
+        $secs = $entry ? max(0, (int) $entry['seconds']) : 0;
+        $isactive = $entry && !empty($entry['active']);
+
+        if ($this->is_downloading()) {
+            return (string) $secs;
+        }
+
+        $formatted = \local_examguard\penalty_manager::format_duration_seconds($secs, true);
+        $tooltip = $isactive
+            ? get_string('tokenduration_active_tooltip', 'local_examguard')
+            : get_string('tokenduration_tooltip', 'local_examguard');
+
+        if ($secs === 0 && !$isactive) {
+            return \html_writer::span(s($formatted), 'examguard-muted', ['title' => $tooltip]);
+        }
+
+        $html = \html_writer::span(s($formatted), 'font-weight-bold fw-bold', ['title' => $tooltip]);
+        if ($isactive) {
+            $html .= ' ' . \html_writer::span(
+                s(get_string('tokenduration_active_badge', 'local_examguard')),
+                'badge badge-warning bg-warning text-dark',
+                ['title' => $tooltip]
+            );
+        }
+
+        return $html;
     }
 
     /**

@@ -242,10 +242,24 @@ if ($table->is_downloading()) {
 }
 
 // Fetch active locked students for the top proctor panel.
+$servernow = time();
 $activelocks = \local_examguard\penalty_manager::get_active_locked_penalties($courseid, $quizid, $q);
 $totalactivelocks = ($q !== '')
     ? \local_examguard\penalty_manager::count_active_locked_penalties($courseid, $quizid)
     : count($activelocks);
+
+// Batch-preload leave / token-lock durations for all currently locked attempts (zero N+1).
+$activelockdurations = ['by_attempt' => [], 'by_log' => []];
+if (!empty($activelocks)) {
+    $activeattemptids = [];
+    foreach ($activelocks as $alock) {
+        $activeattemptids[] = (int) $alock->attemptid;
+    }
+    $activelockdurations = \local_examguard\penalty_manager::get_token_lock_durations_for_attempts(
+        $activeattemptids,
+        $servernow
+    );
+}
 
 // Filter dropdown options (only needed outside single-quiz cmid mode).
 $courses = [];
@@ -623,6 +637,17 @@ if (empty($activelocks)) {
     $activepanel .= html_writer::tag('th', get_string('th_lockstatus', 'local_examguard'));
     $activepanel .= html_writer::tag('th', get_string('th_totalviolations', 'local_examguard'));
     $activepanel .= html_writer::tag('th', get_string('th_frozen', 'local_examguard'));
+    $activepanel .= html_writer::tag(
+        'th',
+        html_writer::span(
+            s(get_string('th_tokenduration', 'local_examguard')) . ' &#9432;',
+            '',
+            [
+                'title' => get_string('tokenduration_tooltip', 'local_examguard'),
+                'style' => 'cursor:help;border-bottom:1px dotted currentColor;',
+            ]
+        )
+    );
     if ($canmanage) {
         $activepanel .= html_writer::tag('th', get_string('th_actions', 'local_examguard'));
     }
@@ -664,6 +689,42 @@ if (empty($activelocks)) {
 
         $frozencell = ((int) $lock->frozenseconds > 0) ? format_time((int) $lock->frozenseconds) : '-';
 
+        $durinfo = $activelockdurations['by_attempt'][(int) $lock->attemptid] ?? null;
+        $dursecs = $durinfo ? max(0, (int) $durinfo['seconds']) : 0;
+        $duractive = $durinfo && !empty($durinfo['active']);
+        $dursince = $durinfo ? (int) ($durinfo['active_since'] ?? 0) : 0;
+        $durprev = ($duractive && $durinfo) ? max(0, $dursecs - (int) ($durinfo['active_secs'] ?? 0)) : $dursecs;
+        if ($durinfo === null && !empty($lock->tokenlocked) && !empty($lock->tokenlocktime)) {
+            $dursince = (int) $lock->tokenlocktime;
+            $dursecs = max(0, $servernow - $dursince);
+            $duractive = true;
+            $durprev = 0;
+        }
+        $durtooltip = $duractive
+            ? get_string('tokenduration_active_tooltip', 'local_examguard')
+            : get_string('tokenduration_tooltip', 'local_examguard');
+        $durformatted = \local_examguard\penalty_manager::format_duration_seconds($dursecs, true);
+        if ($duractive && $dursince > 0) {
+            $durcell = html_writer::span(
+                s($durformatted),
+                'font-weight-bold fw-bold',
+                [
+                    'title'                      => $durtooltip,
+                    'data-examguard-elapsed-since' => $dursince,
+                    'data-examguard-elapsed-prev'  => $durprev,
+                    'style'                      => 'font-variant-numeric:tabular-nums;',
+                ]
+            ) . ' ' . html_writer::span(
+                s(get_string('tokenduration_active_badge', 'local_examguard')),
+                'badge badge-warning bg-warning text-dark',
+                ['title' => $durtooltip]
+            );
+        } else if ($dursecs > 0) {
+            $durcell = html_writer::span(s($durformatted), 'font-weight-bold fw-bold', ['title' => $durtooltip]);
+        } else {
+            $durcell = html_writer::span(s($durformatted), 'examguard-muted', ['title' => $durtooltip]);
+        }
+
         $activepanel .= html_writer::start_tag('tr');
         $activepanel .= html_writer::tag('td', $studentcell);
         if (!$cmid) {
@@ -676,6 +737,7 @@ if (empty($activelocks)) {
         $activepanel .= html_writer::tag('td', $remainingcell);
         $activepanel .= html_writer::tag('td', (string) (int) $lock->violationcount);
         $activepanel .= html_writer::tag('td', $frozencell);
+        $activepanel .= html_writer::tag('td', $durcell);
 
         if ($canmanage) {
             $confirmmsg = get_string('resetpenalty_confirm', 'local_examguard', $studentname);
@@ -811,23 +873,43 @@ foreach ($cards as $card) {
 }
 $summaryhtml .= html_writer::end_div();
 
-// Lightweight live countdown script for the Active Locks table (vanilla ES5).
-$servernow = time();
+// Lightweight live countdown & elapsed leave-duration script for the Active Locks table (vanilla ES5).
+$durshorttpl = json_encode(
+    get_string('duration_seconds_short', 'local_examguard', '{$a}'),
+    JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT
+);
+$durclocktpl = json_encode(
+    get_string('duration_seconds_clock', 'local_examguard', (object) ['seconds' => '{$s}', 'clock' => '{$c}']),
+    JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT
+);
 $countdownjs = "(function(){"
     . "var nodes=document.querySelectorAll('[data-examguard-until]');"
-    . "if(!nodes.length){return;}"
+    . "var elapsed=document.querySelectorAll('[data-examguard-elapsed-since]');"
+    . "if(!nodes.length&&!elapsed.length){return;}"
     . "var offset=" . $servernow . "-Math.floor(new Date().getTime()/1000);"
+    . "var shortTpl=" . $durshorttpl . ";"
+    . "var clockTpl=" . $durclocktpl . ";"
     . "function pad(n){return n<10?'0'+n:String(n);}"
     . "function fmt(s){"
     . "s=Math.max(0,Math.floor(s));"
     . "var h=Math.floor(s/3600),m=Math.floor((s%3600)/60),r=s%60;"
     . "return h>0?pad(h)+':'+pad(m)+':'+pad(r):pad(m)+':'+pad(r);"
     . "}"
+    . "function fmtDur(s){"
+    . "s=Math.max(0,Math.floor(s));"
+    . "if(s===0){return shortTpl.split('{\$a}').join('0');}"
+    . "return clockTpl.split('{\$s}').join(String(s)).split('{\$c}').join(fmt(s));"
+    . "}"
     . "function tick(){"
     . "var now=Math.floor(new Date().getTime()/1000)+offset;"
     . "for(var i=0;i<nodes.length;i++){"
     . "var until=parseInt(nodes[i].getAttribute('data-examguard-until'),10)||0;"
     . "nodes[i].textContent=fmt(until-now);"
+    . "}"
+    . "for(var j=0;j<elapsed.length;j++){"
+    . "var since=parseInt(elapsed[j].getAttribute('data-examguard-elapsed-since'),10)||0;"
+    . "var prev=parseInt(elapsed[j].getAttribute('data-examguard-elapsed-prev'),10)||0;"
+    . "if(since>0){elapsed[j].textContent=fmtDur(prev+Math.max(0,now-since));}"
     . "}"
     . "}"
     . "tick();window.setInterval(tick,1000);"
@@ -839,17 +921,31 @@ if ($courseid > 0) {
     $canexportgrades = \local_examguard\grade_exporter::can_export($exportcontext);
 }
 
+$canmonitortokens = has_capability('local/examguard:viewreport', $context)
+    || has_capability('local/examguard:manage', $context)
+    || ($courseid === 0 && \local_examguard\penalty_manager::user_can_access_token_monitor((int) $USER->id, 0));
+
 echo $OUTPUT->header();
-if ($canexportgrades) {
-    $exporturl = new moodle_url('/local/examguard/export_grades.php', ['courseid' => $courseid]);
-    echo html_writer::div(
-        html_writer::link(
+if ($canmonitortokens || $canexportgrades) {
+    $headeractions = '';
+    if ($canmonitortokens) {
+        $tokensparams = ($courseid > 0) ? ['courseid' => $courseid] : [];
+        $tokensurl = new moodle_url('/local/examguard/tokens.php', $tokensparams);
+        $headeractions .= html_writer::link(
+            $tokensurl,
+            get_string('tokenmonitor_btn', 'local_examguard'),
+            ['class' => 'btn btn-outline-primary btn-sm']
+        );
+    }
+    if ($canexportgrades) {
+        $exporturl = new moodle_url('/local/examguard/export_grades.php', ['courseid' => $courseid]);
+        $headeractions .= html_writer::link(
             $exporturl,
             get_string('exportgrades_btn', 'local_examguard'),
             ['class' => 'btn btn-outline-success btn-sm']
-        ),
-        'd-flex justify-content-end mb-3'
-    );
+        );
+    }
+    echo html_writer::div($headeractions, 'd-flex flex-wrap justify-content-end gap-2 mb-3');
 }
 echo html_writer::div(get_string('reportintro', 'local_examguard'), 'alert alert-info');
 if ($tokencard !== '') {
@@ -857,7 +953,8 @@ if ($tokencard !== '') {
 }
 echo $activepanel;
 echo $summaryhtml;
-echo html_writer::tag('h4', get_string('historylogs_heading', 'local_examguard'), ['class' => 'mt-3 mb-2']);
+echo html_writer::tag('h4', get_string('historylogs_heading', 'local_examguard'), ['class' => 'mt-3 mb-1']);
+echo html_writer::div(s(get_string('tokenduration_note', 'local_examguard')), 'text-muted small mb-2');
 echo $filterhtml;
 $table->out($perpage, true);
 if (!empty($activelocks)) {

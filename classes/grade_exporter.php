@@ -77,6 +77,12 @@ class grade_exporter {
     /** @var bool Whether to include per-quiz frozen timer columns (in seconds). */
     protected $includefrozen;
 
+    /** @var bool Whether to include per-quiz leave / token-lock duration columns (in seconds). */
+    protected $includetokenduration;
+
+    /** @var bool Whether to include the cross-quiz Total Leave / Token Duration column (in seconds). */
+    protected $includetotaltokenduration;
+
     /** @var bool Whether to include only active course enrolments (matches Moodle grade export default). */
     protected $onlyactive;
 
@@ -92,6 +98,8 @@ class grade_exporter {
      *     - layout (string): 'adjacent' or 'grouped'.
      *     - includetotal (bool): include total violations column.
      *     - includefrozen (bool): include per-quiz frozen seconds columns.
+     *     - includetokenduration (bool): include per-quiz leave / token-lock duration columns (seconds).
+     *     - includetotaltokenduration (bool): include cross-quiz total leave / token-lock duration column (seconds).
      *     - onlyactive (bool): restrict to active enrolments only (default true).
      */
     public function __construct(\stdClass $course, array $options = []) {
@@ -112,6 +120,8 @@ class grade_exporter {
 
         $this->includetotal = array_key_exists('includetotal', $options) ? (bool) $options['includetotal'] : true;
         $this->includefrozen = !empty($options['includefrozen']);
+        $this->includetokenduration = !empty($options['includetokenduration']);
+        $this->includetotaltokenduration = !empty($options['includetotaltokenduration']);
         $this->onlyactive = array_key_exists('onlyactive', $options) ? (bool) $options['onlyactive'] : true;
     }
 
@@ -260,6 +270,9 @@ class grade_exporter {
                 if ($this->includefrozen) {
                     $columns[] = $this->make_frozen_column($item);
                 }
+                if ($this->includetokenduration) {
+                    $columns[] = $this->make_tokenduration_column($item);
+                }
             }
         } else {
             foreach ($items as $item) {
@@ -273,6 +286,11 @@ class grade_exporter {
                     $columns[] = $this->make_frozen_column($item);
                 }
             }
+            if ($this->includetokenduration) {
+                foreach ($items as $item) {
+                    $columns[] = $this->make_tokenduration_column($item);
+                }
+            }
         }
 
         if ($this->includetotal) {
@@ -281,6 +299,15 @@ class grade_exporter {
                 'type'   => 'totalviolations',
                 'header' => $totalheader,
                 'width'  => max(18, min(32, \core_text::strlen($totalheader) + 4)),
+            ];
+        }
+
+        if ($this->includetotaltokenduration) {
+            $totaldurheader = get_string('exportgrades_col_totaltokenduration', 'local_examguard');
+            $columns[] = [
+                'type'   => 'totaltokenduration',
+                'header' => $totaldurheader,
+                'width'  => max(22, min(36, \core_text::strlen($totaldurheader) + 4)),
             ];
         }
 
@@ -349,6 +376,9 @@ class grade_exporter {
         $grades = $this->fetch_bulk_grades($itemids, $userids);
         $attempted = !empty($quizids) ? $this->fetch_bulk_attempts($quizids, $userids) : [];
         $penalties = !empty($quizids) ? $this->fetch_bulk_penalties($quizids, $userids) : [];
+        $tokendurations = (!empty($quizids) && ($this->includetokenduration || $this->includetotaltokenduration))
+            ? penalty_manager::get_token_lock_durations_by_user_quiz($quizids, $userids, (int) $this->course->id, $downloadtime)
+            : [];
 
         $rows = [];
         foreach ($users as $userid => $user) {
@@ -356,7 +386,9 @@ class grade_exporter {
             $itemgrades = [];
             $itemviolations = [];
             $itemfrozen = [];
+            $itemtokenduration = [];
             $totalviolations = 0;
+            $totaltokenduration = 0;
 
             foreach ($items as $itemid => $item) {
                 $itemid = (int) $itemid;
@@ -365,7 +397,8 @@ class grade_exporter {
                 $finalgrade = $grades[$userid][$itemid] ?? null;
                 $haspenalty = ($quizid > 0) && isset($penalties[$userid][$quizid]);
                 $hasattempt = ($quizid > 0) && !empty($attempted[$userid][$quizid]);
-                $participated = $haspenalty || $hasattempt || ($finalgrade !== null);
+                $hasduration = ($quizid > 0) && isset($tokendurations[$userid][$quizid]);
+                $participated = $haspenalty || $hasattempt || $hasduration || ($finalgrade !== null);
 
                 $itemgrades[$itemid] = ($finalgrade !== null)
                     ? round((float) $finalgrade, $item->resolveddecimals)
@@ -374,21 +407,27 @@ class grade_exporter {
                 if ($participated) {
                     $vcount = $haspenalty ? (int) $penalties[$userid][$quizid]->violations : 0;
                     $fsecs = $haspenalty ? (int) $penalties[$userid][$quizid]->frozen : 0;
+                    $dsecs = $hasduration ? max(0, (int) $tokendurations[$userid][$quizid]['seconds']) : 0;
                     $itemviolations[$itemid] = $vcount;
                     $itemfrozen[$itemid] = $fsecs;
+                    $itemtokenduration[$itemid] = $dsecs;
                     $totalviolations += $vcount;
+                    $totaltokenduration += $dsecs;
                 } else {
                     $itemviolations[$itemid] = null;
                     $itemfrozen[$itemid] = null;
+                    $itemtokenduration[$itemid] = null;
                 }
             }
 
             $rows[] = [
-                'user'            => $user,
-                'grades'          => $itemgrades,
-                'violations'      => $itemviolations,
-                'frozen'          => $itemfrozen,
-                'totalviolations' => $totalviolations,
+                'user'               => $user,
+                'grades'             => $itemgrades,
+                'violations'         => $itemviolations,
+                'frozen'             => $itemfrozen,
+                'tokenduration'      => $itemtokenduration,
+                'totalviolations'    => $totalviolations,
+                'totaltokenduration' => $totaltokenduration,
             ];
         }
 
@@ -469,8 +508,22 @@ class grade_exporter {
                         }
                         break;
 
+                    case 'tokenduration':
+                        $itemid = $coldef['itemid'];
+                        $dsecs = $rowdata['tokenduration'][$itemid] ?? null;
+                        if ($dsecs !== null) {
+                            $worksheet->write_number($rowindex, $colindex, (int) $dsecs);
+                        } else {
+                            $worksheet->write_string($rowindex, $colindex, '-');
+                        }
+                        break;
+
                     case 'totalviolations':
                         $worksheet->write_number($rowindex, $colindex, (int) $rowdata['totalviolations']);
+                        break;
+
+                    case 'totaltokenduration':
+                        $worksheet->write_number($rowindex, $colindex, (int) ($rowdata['totaltokenduration'] ?? 0));
                         break;
 
                     case 'lastdownloaded':
@@ -593,6 +646,23 @@ class grade_exporter {
     }
 
     /**
+     * Build column descriptor for a per-quiz leave / token-lock duration column (seconds).
+     *
+     * @param \stdClass $item quiz grade item.
+     * @return array
+     */
+    protected function make_tokenduration_column(\stdClass $item): array {
+        $header = get_string('exportgrades_col_tokenduration', 'local_examguard', $item->displayname);
+        return [
+            'type'   => 'tokenduration',
+            'itemid' => (int) $item->id,
+            'quizid' => (int) $item->iteminstance,
+            'header' => $header,
+            'width'  => max(22, min(36, \core_text::strlen($header) + 3)),
+        ];
+    }
+
+    /**
      * Build empty row structures when no quiz items are selected.
      *
      * @param \stdClass[] $users user records.
@@ -602,11 +672,13 @@ class grade_exporter {
         $rows = [];
         foreach ($users as $user) {
             $rows[] = [
-                'user'            => $user,
-                'grades'          => [],
-                'violations'      => [],
-                'frozen'          => [],
-                'totalviolations' => 0,
+                'user'               => $user,
+                'grades'             => [],
+                'violations'         => [],
+                'frozen'             => [],
+                'tokenduration'      => [],
+                'totalviolations'    => 0,
+                'totaltokenduration' => 0,
             ];
         }
         return $rows;

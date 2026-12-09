@@ -1130,6 +1130,779 @@ class penalty_manager {
     }
 
     /**
+     * Check whether a user has permission to open the Live Token Monitor page/API.
+     *
+     * @param int $userid user id to check.
+     * @param int $courseid optional course id (0 for multi-course system view).
+     * @return bool true if the user is allowed to monitor tokens in the given scope.
+     */
+    public static function user_can_access_token_monitor(int $userid, int $courseid = 0): bool {
+        if ($userid <= 0 || isguestuser($userid)) {
+            return false;
+        }
+        if (is_siteadmin($userid)) {
+            return true;
+        }
+
+        if ($courseid > 0) {
+            $coursecontext = \context_course::instance($courseid, IGNORE_MISSING);
+            if (!$coursecontext) {
+                return false;
+            }
+            return has_capability('local/examguard:viewreport', $coursecontext, $userid)
+                || has_capability('local/examguard:manage', $coursecontext, $userid);
+        }
+
+        $syscontext = \context_system::instance();
+        if (has_capability('local/examguard:viewall', $syscontext, $userid)
+                || has_capability('local/examguard:viewreport', $syscontext, $userid)
+                || has_capability('local/examguard:manage', $syscontext, $userid)) {
+            return true;
+        }
+
+        $viewcourses = get_user_capability_course('local/examguard:viewreport', $userid, true, '', '', 1);
+        if (!empty($viewcourses)) {
+            return true;
+        }
+        $managecourses = get_user_capability_course('local/examguard:manage', $userid, true, '', '', 1);
+        if (!empty($managecourses)) {
+            return true;
+        }
+
+        // Fallback for module-level capability overrides on any active monitored quiz.
+        $monitored = self::get_monitored_quizzes_with_tokens($userid, 0, false);
+        return !empty($monitored);
+    }
+
+    /**
+     * Sanitise a CSV string, single integer, or array of course IDs into unique positive integers.
+     *
+     * @param array|string|int|null $raw raw course IDs input.
+     * @return int[] list of unique positive course IDs.
+     */
+    public static function normalise_course_ids($raw): array {
+        if (is_int($raw)) {
+            return ($raw > 0) ? [$raw] : [];
+        }
+        if (is_string($raw)) {
+            $raw = trim($raw);
+            if ($raw === '') {
+                return [];
+            }
+            $parts = explode(',', $raw);
+        } else if (is_array($raw)) {
+            $parts = $raw;
+        } else {
+            return [];
+        }
+
+        $clean = [];
+        foreach ($parts as $val) {
+            if (is_int($val)) {
+                $id = $val;
+            } else if (is_string($val)) {
+                $trimmed = trim($val);
+                if ($trimmed === '' || !ctype_digit($trimmed)) {
+                    continue;
+                }
+                $id = (int) $trimmed;
+            } else {
+                continue;
+            }
+            if ($id > 0) {
+                $clean[$id] = $id;
+            }
+        }
+
+        return array_values($clean);
+    }
+
+    /**
+     * Fetch all active ExamGuard token-enabled quizzes that a user is permitted to monitor,
+     * enriched with live rotating token metadata and real-time locked/in-progress counts.
+     *
+     * Strictly checks per-quiz module capabilities (local/examguard:viewreport or
+     * local/examguard:manage, or site admin) so students and teachers from other courses
+     * never receive tokens outside their authorised scope.
+     *
+     * @param int $userid user id requesting the monitored quiz list.
+     * @param int $courseid optional single course filter (0 = all permitted courses).
+     * @param bool $onlyongoing when true, limit to quizzes within the active exam window or with in-progress attempts.
+     * @param array $courseids optional list of course IDs to filter by (empty = no multi-course restriction).
+     * @param int|null $now optional server timestamp override (defaults to time()).
+     * @return array list of associative arrays describing each permitted monitored quiz.
+     */
+    public static function get_monitored_quizzes_with_tokens(int $userid, int $courseid = 0,
+            bool $onlyongoing = false, array $courseids = [], ?int $now = null): array {
+        global $DB;
+
+        if ($userid <= 0 || isguestuser($userid)) {
+            return [];
+        }
+        if (!self::setting_bool('enabled', true)) {
+            return [];
+        }
+
+        $filtercourseids = self::normalise_course_ids($courseids);
+        if ($courseid > 0) {
+            if (!empty($filtercourseids) && !in_array($courseid, $filtercourseids, true)) {
+                return [];
+            }
+            $filtercourseids = [$courseid];
+        }
+
+        $now = $now ?? time();
+        $params = [
+            'modname' => 'quiz',
+        ];
+        $where = "eq.enabled = 1
+                  AND eq.tokenenabled = 1
+                  AND c.visible = 1
+                  AND cm.visible = 1
+                  AND cm.deletioninprogress = 0";
+
+        $courseidset = null;
+        if (!empty($filtercourseids)) {
+            $courseidset = array_fill_keys($filtercourseids, true);
+            if (count($filtercourseids) === 1) {
+                $where .= " AND q.course = :courseid";
+                $params['courseid'] = $filtercourseids[0];
+            } else if (count($filtercourseids) <= 500) {
+                list($cinsql, $cinparams) = $DB->get_in_or_equal($filtercourseids, SQL_PARAMS_NAMED, 'fcid');
+                $where .= " AND q.course $cinsql";
+                $params = array_merge($params, $cinparams);
+            }
+        }
+
+        if ($onlyongoing) {
+            $where .= " AND (
+                ((q.timeopen = 0 OR q.timeopen <= :openwindow) AND (q.timeclose = 0 OR q.timeclose >= :closewindow))
+                OR EXISTS (
+                    SELECT 1
+                      FROM {quiz_attempts} qa
+                     WHERE qa.quiz = q.id
+                       AND qa.state = :inprogressstate
+                       AND qa.preview = 0
+                )
+            )";
+            $params['openwindow'] = $now + 900;
+            $params['closewindow'] = $now - 300;
+            $params['inprogressstate'] = 'inprogress';
+        }
+
+        $sql = "SELECT cm.id AS cmid,
+                       q.id AS quizid,
+                       q.name AS quizname,
+                       q.timeopen,
+                       q.timeclose,
+                       c.id AS courseid,
+                       c.fullname AS coursename,
+                       c.shortname AS course_shortname
+                  FROM {local_examguard_quiz} eq
+                  JOIN {quiz} q ON q.id = eq.quizid
+                  JOIN {course} c ON c.id = q.course
+                  JOIN {modules} m ON m.name = :modname
+                  JOIN {course_modules} cm ON cm.module = m.id
+                                          AND cm.instance = q.id
+                                          AND cm.course = q.course
+                 WHERE $where
+              ORDER BY c.fullname ASC, q.name ASC, q.id ASC";
+
+        $rows = $DB->get_records_sql($sql, $params);
+        if (empty($rows)) {
+            return [];
+        }
+
+        $issiteadmin = is_siteadmin($userid);
+        $permitted = [];
+        $quizids = [];
+
+        foreach ($rows as $row) {
+            if ($courseidset !== null && !isset($courseidset[(int) $row->courseid])) {
+                continue;
+            }
+
+            $cmid = (int) $row->cmid;
+            $modcontext = \context_module::instance($cmid, IGNORE_MISSING);
+            if (!$modcontext) {
+                continue;
+            }
+
+            $canmanage = $issiteadmin || has_capability('local/examguard:manage', $modcontext, $userid);
+            $canview = $canmanage || has_capability('local/examguard:viewreport', $modcontext, $userid);
+            if (!$canview) {
+                continue;
+            }
+
+            $row->modcontext = $modcontext;
+            $row->canmanage = $canmanage;
+            $permitted[] = $row;
+            $quizids[] = (int) $row->quizid;
+        }
+
+        if (empty($permitted)) {
+            return [];
+        }
+
+        $lockedcounts = [];
+        $activecounts = [];
+
+        foreach (array_chunk(array_values(array_unique($quizids)), 500) as $idchunk) {
+            list($lockinsql, $lockinparams) = $DB->get_in_or_equal($idchunk, SQL_PARAMS_NAMED, 'lqid');
+            $lockinparams['locknow'] = $now;
+            $locksql = "SELECT p.quizid, COUNT(DISTINCT p.userid) AS cnt
+                          FROM {local_examguard_penalty} p
+                         WHERE p.quizid $lockinsql
+                           AND (p.penaltyuntil > :locknow OR p.tokenlocked = 1)
+                      GROUP BY p.quizid";
+            $lockrows = $DB->get_records_sql($locksql, $lockinparams);
+            foreach ($lockrows as $lr) {
+                $lockedcounts[(int) $lr->quizid] = (int) $lr->cnt;
+            }
+
+            list($actinsql, $actinparams) = $DB->get_in_or_equal($idchunk, SQL_PARAMS_NAMED, 'aqid');
+            $actinparams['actstate'] = 'inprogress';
+            $actsql = "SELECT qa.quiz AS quizid, COUNT(qa.id) AS cnt
+                         FROM {quiz_attempts} qa
+                        WHERE qa.quiz $actinsql
+                          AND qa.state = :actstate
+                          AND qa.preview = 0
+                     GROUP BY qa.quiz";
+            $actrows = $DB->get_records_sql($actsql, $actinparams);
+            foreach ($actrows as $ar) {
+                $activecounts[(int) $ar->quizid] = (int) $ar->cnt;
+            }
+        }
+
+        $result = [];
+        foreach ($permitted as $row) {
+            $qid = (int) $row->quizid;
+            $cid = (int) $row->courseid;
+            $coursecontext = \context_course::instance($cid, IGNORE_MISSING) ?: $row->modcontext;
+            $token = self::get_active_quiz_token($qid, $now);
+
+            $result[] = [
+                'cmid'               => (int) $row->cmid,
+                'quizid'             => $qid,
+                'quizname'           => format_string($row->quizname, true, ['context' => $row->modcontext]),
+                'courseid'           => $cid,
+                'coursename'         => format_string($row->coursename, true, ['context' => $coursecontext]),
+                'course_shortname'   => format_string($row->course_shortname, true, ['context' => $coursecontext]),
+                'timeopen'           => (int) $row->timeopen,
+                'timeclose'          => (int) $row->timeclose,
+                'code'               => $token['code'],
+                'interval'           => (int) $token['interval'],
+                'intervaltext'       => format_time((int) $token['interval']),
+                'bucket'             => (int) $token['bucket'],
+                'expiresat'          => (int) $token['expiresat'],
+                'remaining'          => (int) $token['remaining'],
+                'servernow'          => (int) $token['servernow'],
+                'lockedcount'        => $lockedcounts[$qid] ?? 0,
+                'activeattemptcount' => $activecounts[$qid] ?? 0,
+                'canmanage'          => (bool) $row->canmanage,
+            ];
+        }
+
+        return $result;
+    }
+
+    /**
+     * Format a duration in seconds into a human-readable string such as "120 dtk (02:00)" or "0 dtk".
+     *
+     * @param int $seconds duration in seconds (negative values are clamped to 0).
+     * @param bool $withclock whether to append the MM:SS (or HH:MM:SS) representation when > 0.
+     * @param string|null $lang optional explicit language ('id' or 'en'); null uses active Moodle language.
+     * @return string localised formatted duration.
+     */
+    public static function format_duration_seconds(int $seconds, bool $withclock = true, ?string $lang = null): string {
+        $secs = max(0, $seconds);
+        if ($secs === 0 || !$withclock) {
+            return ($lang !== null)
+                ? lang_helper::get_string('duration_seconds_short', $lang, $secs)
+                : get_string('duration_seconds_short', 'local_examguard', $secs);
+        }
+
+        $h = (int) floor($secs / 3600);
+        $m = (int) floor(($secs % 3600) / 60);
+        $s = $secs % 60;
+        $clock = ($h > 0)
+            ? sprintf('%02d:%02d:%02d', $h, $m, $s)
+            : sprintf('%02d:%02d', $m, $s);
+
+        $a = (object) [
+            'seconds' => $secs,
+            'clock'   => $clock,
+        ];
+        return ($lang !== null)
+            ? lang_helper::get_string('duration_seconds_clock', $lang, $a)
+            : get_string('duration_seconds_clock', 'local_examguard', $a);
+    }
+
+    /**
+     * Compute per-attempt and per-log page-leave / token-lock durations in bulk (no N+1).
+     *
+     * Pairs each 'attemptleave' log row chronologically with the next 'tokenunlock' log
+     * (or a 'manualreset' log that cleared a token lock) on the same attempt. If the attempt
+     * is still tokenlocked = 1, the active lock duration is calculated up to $now using
+     * penalty.tokenlocktime (falling back safely to the unpaired attemptleave.timecreated
+     * when tokenlocktime is empty/0).
+     *
+     * @param int[] $attemptids list of quiz attempt IDs.
+     * @param int|null $now optional server timestamp override (defaults to time()).
+     * @return array{by_attempt:array<int,array>,by_log:array<int,array>}
+     */
+    public static function get_token_lock_durations_for_attempts(array $attemptids, ?int $now = null): array {
+        global $DB;
+
+        $cleanids = array_values(array_unique(array_filter(array_map('intval', $attemptids), static function(int $id): bool {
+            return $id > 0;
+        })));
+        if (empty($cleanids)) {
+            return ['by_attempt' => [], 'by_log' => []];
+        }
+
+        $now = $now ?? time();
+        $logsbykey = [];
+        $penaltiesbykey = [];
+        $eventtypes = [self::EVENT_ATTEMPTLEAVE, self::EVENT_TOKENUNLOCK, self::EVENT_MANUALRESET];
+
+        foreach (array_chunk($cleanids, 500) as $idchunk) {
+            list($attinsql, $attparams) = $DB->get_in_or_equal($idchunk, SQL_PARAMS_NAMED, 'datt');
+            list($evinsql, $evparams) = $DB->get_in_or_equal($eventtypes, SQL_PARAMS_NAMED, 'devt');
+
+            $logsql = "SELECT id, userid, quizid, attemptid, eventtype, extra, timecreated
+                         FROM {local_examguard_logs}
+                        WHERE attemptid $attinsql
+                          AND eventtype $evinsql
+                     ORDER BY attemptid ASC, userid ASC, timecreated ASC, id ASC";
+            $logrs = $DB->get_recordset_sql($logsql, array_merge($attparams, $evparams));
+            try {
+                foreach ($logrs as $rec) {
+                    $key = (int) $rec->attemptid . ':' . (int) $rec->userid;
+                    $logsbykey[$key][] = $rec;
+                }
+            } finally {
+                $logrs->close();
+            }
+
+            list($peninsql, $penparams) = $DB->get_in_or_equal($idchunk, SQL_PARAMS_NAMED, 'dpen');
+            $pensql = "SELECT id, userid, quizid, attemptid, tokenlocked, tokenlocktime
+                         FROM {local_examguard_penalty}
+                        WHERE attemptid $peninsql";
+            $penrs = $DB->get_recordset_sql($pensql, $penparams);
+            try {
+                foreach ($penrs as $pen) {
+                    $key = (int) $pen->attemptid . ':' . (int) $pen->userid;
+                    $penaltiesbykey[$key] = $pen;
+                }
+            } finally {
+                $penrs->close();
+            }
+        }
+
+        $computed = self::compute_token_lock_durations_from_groups($logsbykey, $penaltiesbykey, $now);
+
+        $byattempt = [];
+        foreach ($computed['by_attempt_user'] as $entry) {
+            $aid = (int) $entry['attemptid'];
+            if (!isset($byattempt[$aid])) {
+                $byattempt[$aid] = [
+                    'seconds'      => (int) $entry['seconds'],
+                    'events'       => (int) $entry['events'],
+                    'active'       => (bool) $entry['active'],
+                    'active_since' => (int) $entry['active_since'],
+                    'active_secs'  => (int) $entry['active_secs'],
+                ];
+            } else {
+                $byattempt[$aid]['seconds'] += (int) $entry['seconds'];
+                $byattempt[$aid]['events'] += (int) $entry['events'];
+                if (!empty($entry['active'])) {
+                    $byattempt[$aid]['active'] = true;
+                    $byattempt[$aid]['active_since'] = (int) $entry['active_since'];
+                    $byattempt[$aid]['active_secs'] = (int) $entry['active_secs'];
+                }
+            }
+        }
+
+        return [
+            'by_attempt' => $byattempt,
+            'by_log'     => $computed['by_log'],
+        ];
+    }
+
+    /**
+     * Resolve the server epoch timestamp when the current Re-entry Token lock began for an attempt.
+     *
+     * Priority order:
+     * 1. Latest 'attemptleave' log timecreated for this attempt/user (if available).
+     * 2. Penalty state tokenlocktime (if > 0).
+     * 3. Current server time ($now / time()) as safe fallback.
+     *
+     * @param int $attemptid quiz attempt ID.
+     * @param int $userid student user ID.
+     * @param \stdClass|null $state optional already-loaded local_examguard_penalty row.
+     * @param int|null $now optional server timestamp override (defaults to time()).
+     * @return int server UNIX timestamp representing when the active lock began.
+     */
+    public static function get_active_token_lock_since(int $attemptid, int $userid,
+            ?\stdClass $state = null, ?int $now = null): int {
+        global $DB;
+
+        $ts = $now ?? time();
+        if ($attemptid <= 0 || $userid <= 0) {
+            return $ts;
+        }
+
+        // 1. Latest 'attemptleave' log timecreated for this attempt and user.
+        $latestleave = $DB->get_field_sql(
+            "SELECT MAX(timecreated)
+               FROM {local_examguard_logs}
+              WHERE attemptid = :attemptid
+                AND userid = :userid
+                AND eventtype = :eventtype",
+            [
+                'attemptid' => $attemptid,
+                'userid'    => $userid,
+                'eventtype' => self::EVENT_ATTEMPTLEAVE,
+            ]
+        );
+        if ($latestleave !== false && $latestleave !== null && (int) $latestleave > 0) {
+            return (int) $latestleave;
+        }
+
+        // 2. Fallback to tokenlocktime in local_examguard_penalty.
+        if ($state === null) {
+            $state = self::get_state($attemptid, $userid);
+        }
+        if ($state && !empty($state->tokenlocktime) && (int) $state->tokenlocktime > 0) {
+            return (int) $state->tokenlocktime;
+        }
+
+        // 3. Final fallback to current server time.
+        return $ts;
+    }
+
+    /**
+     * Convenience helper returning token-lock duration summary for a single quiz attempt.
+     *
+     * @param int $attemptid quiz attempt ID.
+     * @param int|null $now optional server timestamp override (defaults to time()).
+     * @return array{seconds:int,events:int,active:bool,active_since:int,active_secs:int}
+     */
+    public static function get_attempt_token_lock_duration(int $attemptid, ?int $now = null): array {
+        if ($attemptid <= 0) {
+            return [
+                'seconds'      => 0,
+                'events'       => 0,
+                'active'       => false,
+                'active_since' => 0,
+                'active_secs'  => 0,
+            ];
+        }
+
+        $data = self::get_token_lock_durations_for_attempts([$attemptid], $now);
+        return $data['by_attempt'][$attemptid] ?? [
+            'seconds'      => 0,
+            'events'       => 0,
+            'active'       => false,
+            'active_since' => 0,
+            'active_secs'  => 0,
+        ];
+    }
+
+    /**
+     * Bulk-aggregate page-leave / token-lock durations keyed by [userid][quizid] (no N+1).
+     *
+     * Intended for Excel export and course-wide summaries. Sums all closed lock intervals
+     * (attemptleave -> tokenunlock / token-clearing manualreset) plus any currently active
+     * tokenlocked = 1 interval (counted up to $now) across all attempts of a student in a quiz.
+     *
+     * @param int[] $quizids list of quiz IDs.
+     * @param int[] $userids optional list of user IDs to restrict the scan (empty = all users).
+     * @param int $courseid optional course ID filter (0 = all courses).
+     * @param int|null $now optional server timestamp override (defaults to time()).
+     * @return array<int, array<int, array{seconds:int,events:int,active:bool}>>
+     */
+    public static function get_token_lock_durations_by_user_quiz(array $quizids, array $userids = [],
+            int $courseid = 0, ?int $now = null): array {
+        global $DB;
+
+        $cleanquizids = array_values(array_unique(array_filter(array_map('intval', $quizids), static function(int $id): bool {
+            return $id > 0;
+        })));
+        if (empty($cleanquizids)) {
+            return [];
+        }
+
+        $cleanuserids = array_values(array_unique(array_filter(array_map('intval', $userids), static function(int $id): bool {
+            return $id > 0;
+        })));
+        $userchunks = !empty($cleanuserids) ? array_chunk($cleanuserids, 500) : [null];
+
+        $now = $now ?? time();
+        $logsbykey = [];
+        $penaltiesbykey = [];
+        $eventtypes = [self::EVENT_ATTEMPTLEAVE, self::EVENT_TOKENUNLOCK, self::EVENT_MANUALRESET];
+
+        foreach (array_chunk($cleanquizids, 500) as $quizchunk) {
+            list($qinsql, $qparams) = $DB->get_in_or_equal($quizchunk, SQL_PARAMS_NAMED, 'dqz');
+            list($evinsql, $evparams) = $DB->get_in_or_equal($eventtypes, SQL_PARAMS_NAMED, 'dqev');
+
+            foreach ($userchunks as $uchunk) {
+                $logwhere = "quizid $qinsql AND eventtype $evinsql";
+                $logparams = array_merge($qparams, $evparams);
+                if ($courseid > 0) {
+                    $logwhere .= " AND courseid = :dqcourse";
+                    $logparams['dqcourse'] = $courseid;
+                }
+                if ($uchunk !== null) {
+                    list($uinsql, $uparams) = $DB->get_in_or_equal($uchunk, SQL_PARAMS_NAMED, 'dqu');
+                    $logwhere .= " AND userid $uinsql";
+                    $logparams = array_merge($logparams, $uparams);
+                }
+
+                $logsql = "SELECT id, userid, quizid, attemptid, eventtype, extra, timecreated
+                             FROM {local_examguard_logs}
+                            WHERE $logwhere
+                         ORDER BY userid ASC, quizid ASC, attemptid ASC, timecreated ASC, id ASC";
+                $logrs = $DB->get_recordset_sql($logsql, $logparams);
+                try {
+                    foreach ($logrs as $rec) {
+                        $key = (int) $rec->attemptid . ':' . (int) $rec->userid;
+                        $logsbykey[$key][] = $rec;
+                    }
+                } finally {
+                    $logrs->close();
+                }
+
+                list($pqinsql, $pqparams) = $DB->get_in_or_equal($quizchunk, SQL_PARAMS_NAMED, 'dpqz');
+                $penwhere = "quizid $pqinsql AND (tokenlocked = 1 OR tokenlocktime > 0)";
+                $penparams = $pqparams;
+                if ($courseid > 0) {
+                    $penwhere .= " AND courseid = :dpcourse";
+                    $penparams['dpcourse'] = $courseid;
+                }
+                if ($uchunk !== null) {
+                    list($puinsql, $puparams) = $DB->get_in_or_equal($uchunk, SQL_PARAMS_NAMED, 'dpqu');
+                    $penwhere .= " AND userid $puinsql";
+                    $penparams = array_merge($penparams, $puparams);
+                }
+
+                $pensql = "SELECT id, userid, quizid, attemptid, tokenlocked, tokenlocktime
+                             FROM {local_examguard_penalty}
+                            WHERE $penwhere";
+                $penrs = $DB->get_recordset_sql($pensql, $penparams);
+                try {
+                    foreach ($penrs as $pen) {
+                        $key = (int) $pen->attemptid . ':' . (int) $pen->userid;
+                        $penaltiesbykey[$key] = $pen;
+                    }
+                } finally {
+                    $penrs->close();
+                }
+            }
+        }
+
+        $computed = self::compute_token_lock_durations_from_groups($logsbykey, $penaltiesbykey, $now);
+
+        $summary = [];
+        foreach ($computed['by_attempt_user'] as $entry) {
+            $uid = (int) $entry['userid'];
+            $qid = (int) $entry['quizid'];
+            if ($uid <= 0 || $qid <= 0) {
+                continue;
+            }
+            if (!isset($summary[$uid][$qid])) {
+                $summary[$uid][$qid] = [
+                    'seconds' => 0,
+                    'events'  => 0,
+                    'active'  => false,
+                ];
+            }
+            $summary[$uid][$qid]['seconds'] += (int) $entry['seconds'];
+            $summary[$uid][$qid]['events'] += (int) $entry['events'];
+            if (!empty($entry['active'])) {
+                $summary[$uid][$qid]['active'] = true;
+            }
+        }
+
+        return $summary;
+    }
+
+    /**
+     * Core deterministic state machine pairing attemptleave -> tokenunlock / manualreset
+     * and active tokenlocked intervals from grouped log & penalty records.
+     *
+     * @param array<string, \stdClass[]> $logsbykey logs keyed by "attemptid:userid" in chronological order.
+     * @param array<string, \stdClass> $penaltiesbykey penalty rows keyed by "attemptid:userid".
+     * @param int $now server timestamp used for currently active token locks.
+     * @return array{by_attempt_user:array<string,array>,by_log:array<int,array>}
+     */
+    protected static function compute_token_lock_durations_from_groups(array $logsbykey,
+            array $penaltiesbykey, int $now): array {
+        $allkeys = array_values(array_unique(array_merge(array_keys($logsbykey), array_keys($penaltiesbykey))));
+        $byattemptuser = [];
+        $bylog = [];
+
+        foreach ($allkeys as $key) {
+            $logs = $logsbykey[$key] ?? [];
+            $pen = $penaltiesbykey[$key] ?? null;
+
+            $attemptid = 0;
+            $userid = 0;
+            $quizid = 0;
+            if ($pen) {
+                $attemptid = (int) $pen->attemptid;
+                $userid = (int) $pen->userid;
+                $quizid = (int) $pen->quizid;
+            } else if (!empty($logs)) {
+                $attemptid = (int) $logs[0]->attemptid;
+                $userid = (int) $logs[0]->userid;
+                $quizid = (int) $logs[0]->quizid;
+            }
+
+            $totalseconds = 0;
+            $events = 0;
+            $isactive = false;
+            $activesince = 0;
+            $activesecs = 0;
+            $openleave = null;
+
+            foreach ($logs as $log) {
+                $evtype = (string) $log->eventtype;
+                $logid = (int) $log->id;
+                $ts = (int) $log->timecreated;
+                $extra = null;
+                if (!empty($log->extra) && is_string($log->extra)) {
+                    $decoded = json_decode($log->extra, true);
+                    if (is_array($decoded)) {
+                        $extra = $decoded;
+                    }
+                }
+
+                if ($evtype === self::EVENT_ATTEMPTLEAVE) {
+                    // Skip fallback non-token leaves that explicitly recorded tokenlocked = 0.
+                    if (is_array($extra) && array_key_exists('tokenlocked', $extra) && (int) $extra['tokenlocked'] === 0) {
+                        $bylog[$logid] = [
+                            'seconds' => 0,
+                            'active'  => false,
+                            'start'   => $ts,
+                            'end'     => 0,
+                        ];
+                        continue;
+                    }
+                    if ($openleave === null) {
+                        $openleave = $log;
+                    }
+                } else if ($evtype === self::EVENT_TOKENUNLOCK) {
+                    if ($openleave !== null) {
+                        $start = (int) $openleave->timecreated;
+                        $dur = max(0, $ts - $start);
+                        $bylog[(int) $openleave->id] = [
+                            'seconds' => $dur,
+                            'active'  => false,
+                            'start'   => $start,
+                            'end'     => $ts,
+                        ];
+                        $bylog[$logid] = [
+                            'seconds' => $dur,
+                            'active'  => false,
+                            'start'   => $start,
+                            'end'     => $ts,
+                        ];
+                        $totalseconds += $dur;
+                        $events++;
+                        $openleave = null;
+                    } else {
+                        $bylog[$logid] = [
+                            'seconds' => 0,
+                            'active'  => false,
+                            'start'   => 0,
+                            'end'     => $ts,
+                        ];
+                    }
+                } else if ($evtype === self::EVENT_MANUALRESET) {
+                    $clearedtoken = is_array($extra) && !empty($extra['cleared_tokenlock']);
+                    if ($clearedtoken && $openleave !== null) {
+                        $start = (int) $openleave->timecreated;
+                        $dur = max(0, $ts - $start);
+                        $bylog[(int) $openleave->id] = [
+                            'seconds' => $dur,
+                            'active'  => false,
+                            'start'   => $start,
+                            'end'     => $ts,
+                        ];
+                        $bylog[$logid] = [
+                            'seconds' => $dur,
+                            'active'  => false,
+                            'start'   => $start,
+                            'end'     => $ts,
+                        ];
+                        $totalseconds += $dur;
+                        $events++;
+                        $openleave = null;
+                    }
+                }
+            }
+
+            // Handle currently active token lock (tokenlocked = 1).
+            if ($pen && (int) ($pen->tokenlocked ?? 0) === 1) {
+                $penstart = (int) ($pen->tokenlocktime ?? 0);
+                if ($penstart > 0) {
+                    $start = $penstart;
+                } else if ($openleave !== null) {
+                    $start = (int) $openleave->timecreated;
+                } else {
+                    $start = 0;
+                }
+
+                if ($start > 0) {
+                    $activesecs = max(0, $now - $start);
+                    $totalseconds += $activesecs;
+                    $events++;
+                    $isactive = true;
+                    $activesince = $start;
+                    if ($openleave !== null) {
+                        $bylog[(int) $openleave->id] = [
+                            'seconds' => $activesecs,
+                            'active'  => true,
+                            'start'   => $start,
+                            'end'     => $now,
+                        ];
+                        $openleave = null;
+                    }
+                }
+            }
+
+            // Safe fallback when an attemptleave has no tokenunlock partner and is no longer locked.
+            if ($openleave !== null) {
+                $bylog[(int) $openleave->id] = [
+                    'seconds' => 0,
+                    'active'  => false,
+                    'start'   => (int) $openleave->timecreated,
+                    'end'     => 0,
+                ];
+            }
+
+            $byattemptuser[$key] = [
+                'attemptid'    => $attemptid,
+                'userid'       => $userid,
+                'quizid'       => $quizid,
+                'seconds'      => $totalseconds,
+                'events'       => $events,
+                'active'       => $isactive,
+                'active_since' => $activesince,
+                'active_secs'  => $activesecs,
+            ];
+        }
+
+        return [
+            'by_attempt_user' => $byattemptuser,
+            'by_log'          => $bylog,
+        ];
+    }
+
+    /**
      * Fetch all currently locked attempts (penaltyuntil > time()) with user and quiz info.
      *
      * Supports filtering by courseid, quizid and case-insensitive search against

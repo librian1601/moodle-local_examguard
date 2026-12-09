@@ -1,6 +1,6 @@
 # ExamGuard (`local_examguard`)
 
-**Version:** 1.3.5 | **Compatibility:** Moodle 4.4 – 4.5 | **License:** GNU GPL v3.0 or later
+**Version:** 1.3.6 | **Compatibility:** Moodle 4.4 – 4.5 | **License:** GNU GPL v3.0 or later
 
 ExamGuard is a server-enforced anti-cheating, rotating re-entry token, and proctoring monitor for Moodle quiz attempts. It activates strictly for quizzes where ExamGuard is enabled, and ships as plain PHP, CSS, and vanilla ES5 JavaScript — no Node/Grunt build step is required.
 
@@ -167,6 +167,9 @@ Proctors and administrators can open the dashboard and tools from multiple scope
 ---
 
 ## Changelog
+
+### v1.3.6 (Build: 20261204)
+- **Excel Export Exam Start & Finish Columns (`export_grades.php` & `classes/grade_exporter.php`):** Added per-quiz **Start** and **Finish** timestamp columns (`YYYY-MM-DD HH:MM:SS`, sortable chronologically in Excel) to help teachers spot staggered entry and fast-finish patterns without extra SQL queries; automatically compensates `quiz_attempts.timestart` by subtracting ExamGuard's `frozenseconds` shift to preserve true exam start times, shows localized `In progress` / `Sedang mengerjakan` for active attempts, and writes `'-'` for non-participants.
 
 ### v1.3.5 (Build: 20261204)
 - **Live Student Away-Duration Timer (`token.php`):** Added `penalty_manager::get_active_token_lock_since()` resolving lock start time with deterministic priority (`MAX(timecreated)` of `attemptleave` logs → `local_examguard_penalty.tokenlocktime` → `time()` fallback).

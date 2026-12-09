@@ -63,7 +63,7 @@ if ($restrictgroups) {
     $allowedgroupids = null;
 }
 
-// Form defaults (all quizzes checked, adjacent layout, total & duration columns enabled, frozen column disabled).
+// Form defaults (all quizzes checked, adjacent layout, total, duration & start/finish columns enabled, frozen disabled).
 $selecteditemids = array_values(array_map('intval', array_keys($quizitems)));
 $groupid = 0;
 $classfilter = '';
@@ -72,6 +72,7 @@ $includetotal = 1;
 $includefrozen = 0;
 $includetokenduration = 1;
 $includetotaltokenduration = 1;
+$includeattempttimes = 1;
 
 // Handle Excel download strictly over POST + valid sesskey.
 if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
@@ -88,6 +89,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
     $includefrozen = optional_param('includefrozen', 0, PARAM_BOOL);
     $includetokenduration = optional_param('includetokenduration', 0, PARAM_BOOL);
     $includetotaltokenduration = optional_param('includetotaltokenduration', 0, PARAM_BOOL);
+    $includeattempttimes = optional_param('includeattempttimes', 0, PARAM_BOOL);
 
     $validitemids = array_values(array_intersect(
         array_map('intval', array_keys($quizitems)),
@@ -113,6 +115,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
             'includefrozen'             => (bool) $includefrozen,
             'includetokenduration'      => (bool) $includetokenduration,
             'includetotaltokenduration' => (bool) $includetotaltokenduration,
+            'includeattempttimes'       => (bool) $includeattempttimes,
         ]);
         $exporter->download();
         exit;
@@ -346,11 +349,31 @@ if (empty($quizitems)) {
     if ($includetotaltokenduration) {
         $totaltokendurattrs['checked'] = 'checked';
     }
-    echo html_writer::start_div('form-check');
+    echo html_writer::start_div('form-check mb-1');
     echo html_writer::empty_tag('input', $totaltokendurattrs);
     echo html_writer::label(
         get_string('exportgrades_includetotaltokenduration', 'local_examguard'),
         'examguard-include-totaltokenduration',
+        true,
+        ['class' => 'form-check-label']
+    );
+    echo html_writer::end_div();
+
+    $attempttimesattrs = [
+        'type'  => 'checkbox',
+        'name'  => 'includeattempttimes',
+        'value' => '1',
+        'id'    => 'examguard-include-attempttimes',
+        'class' => 'form-check-input',
+    ];
+    if ($includeattempttimes) {
+        $attempttimesattrs['checked'] = 'checked';
+    }
+    echo html_writer::start_div('form-check');
+    echo html_writer::empty_tag('input', $attempttimesattrs);
+    echo html_writer::label(
+        get_string('exportgrades_includeattempttimes', 'local_examguard'),
+        'examguard-include-attempttimes',
         true,
         ['class' => 'form-check-label']
     );

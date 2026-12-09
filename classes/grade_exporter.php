@@ -83,6 +83,9 @@ class grade_exporter {
     /** @var bool Whether to include the cross-quiz Total Leave / Token Duration column (in seconds). */
     protected $includetotaltokenduration;
 
+    /** @var bool Whether to include per-quiz exam Start and Finish timestamp columns. */
+    protected $includeattempttimes;
+
     /** @var bool Whether to include only active course enrolments (matches Moodle grade export default). */
     protected $onlyactive;
 
@@ -100,6 +103,7 @@ class grade_exporter {
      *     - includefrozen (bool): include per-quiz frozen seconds columns.
      *     - includetokenduration (bool): include per-quiz leave / token-lock duration columns (seconds).
      *     - includetotaltokenduration (bool): include cross-quiz total leave / token-lock duration column (seconds).
+     *     - includeattempttimes (bool): include per-quiz exam Start and Finish timestamp columns.
      *     - onlyactive (bool): restrict to active enrolments only (default true).
      */
     public function __construct(\stdClass $course, array $options = []) {
@@ -122,6 +126,7 @@ class grade_exporter {
         $this->includefrozen = !empty($options['includefrozen']);
         $this->includetokenduration = !empty($options['includetokenduration']);
         $this->includetotaltokenduration = !empty($options['includetotaltokenduration']);
+        $this->includeattempttimes = !empty($options['includeattempttimes']);
         $this->onlyactive = array_key_exists('onlyactive', $options) ? (bool) $options['onlyactive'] : true;
     }
 
@@ -273,6 +278,10 @@ class grade_exporter {
                 if ($this->includetokenduration) {
                     $columns[] = $this->make_tokenduration_column($item);
                 }
+                if ($this->includeattempttimes) {
+                    $columns[] = $this->make_timestart_column($item);
+                    $columns[] = $this->make_timefinish_column($item);
+                }
             }
         } else {
             foreach ($items as $item) {
@@ -289,6 +298,12 @@ class grade_exporter {
             if ($this->includetokenduration) {
                 foreach ($items as $item) {
                     $columns[] = $this->make_tokenduration_column($item);
+                }
+            }
+            if ($this->includeattempttimes) {
+                foreach ($items as $item) {
+                    $columns[] = $this->make_timestart_column($item);
+                    $columns[] = $this->make_timefinish_column($item);
                 }
             }
         }
@@ -387,6 +402,8 @@ class grade_exporter {
             $itemviolations = [];
             $itemfrozen = [];
             $itemtokenduration = [];
+            $itemtimestart = [];
+            $itemtimefinish = [];
             $totalviolations = 0;
             $totaltokenduration = 0;
 
@@ -396,7 +413,8 @@ class grade_exporter {
 
                 $finalgrade = $grades[$userid][$itemid] ?? null;
                 $haspenalty = ($quizid > 0) && isset($penalties[$userid][$quizid]);
-                $hasattempt = ($quizid > 0) && !empty($attempted[$userid][$quizid]);
+                $attemptinfo = ($quizid > 0) ? ($attempted[$userid][$quizid] ?? null) : null;
+                $hasattempt = ($attemptinfo !== null);
                 $hasduration = ($quizid > 0) && isset($tokendurations[$userid][$quizid]);
                 $participated = $haspenalty || $hasattempt || $hasduration || ($finalgrade !== null);
 
@@ -418,6 +436,20 @@ class grade_exporter {
                     $itemfrozen[$itemid] = null;
                     $itemtokenduration[$itemid] = null;
                 }
+
+                if ($attemptinfo !== null) {
+                    $itemtimestart[$itemid] = ($attemptinfo->timestart > 0) ? (int) $attemptinfo->timestart : null;
+                    if (!empty($attemptinfo->inprogress)) {
+                        $itemtimefinish[$itemid] = 'inprogress';
+                    } else if ($attemptinfo->timefinish > 0) {
+                        $itemtimefinish[$itemid] = (int) $attemptinfo->timefinish;
+                    } else {
+                        $itemtimefinish[$itemid] = null;
+                    }
+                } else {
+                    $itemtimestart[$itemid] = null;
+                    $itemtimefinish[$itemid] = null;
+                }
             }
 
             $rows[] = [
@@ -426,6 +458,8 @@ class grade_exporter {
                 'violations'         => $itemviolations,
                 'frozen'             => $itemfrozen,
                 'tokenduration'      => $itemtokenduration,
+                'timestart'          => $itemtimestart,
+                'timefinish'         => $itemtimefinish,
                 'totalviolations'    => $totalviolations,
                 'totaltokenduration' => $totaltokenduration,
             ];
@@ -513,6 +547,32 @@ class grade_exporter {
                         $dsecs = $rowdata['tokenduration'][$itemid] ?? null;
                         if ($dsecs !== null) {
                             $worksheet->write_number($rowindex, $colindex, (int) $dsecs);
+                        } else {
+                            $worksheet->write_string($rowindex, $colindex, '-');
+                        }
+                        break;
+
+                    case 'timestart':
+                        $itemid = $coldef['itemid'];
+                        $startts = $rowdata['timestart'][$itemid] ?? null;
+                        if (is_int($startts) && $startts > 0) {
+                            $worksheet->write_string($rowindex, $colindex, userdate($startts, '%Y-%m-%d %H:%M:%S', 99, false));
+                        } else {
+                            $worksheet->write_string($rowindex, $colindex, '-');
+                        }
+                        break;
+
+                    case 'timefinish':
+                        $itemid = $coldef['itemid'];
+                        $finishval = $rowdata['timefinish'][$itemid] ?? null;
+                        if ($finishval === 'inprogress') {
+                            $worksheet->write_string(
+                                $rowindex,
+                                $colindex,
+                                get_string('exportgrades_status_inprogress', 'local_examguard')
+                            );
+                        } else if (is_int($finishval) && $finishval > 0) {
+                            $worksheet->write_string($rowindex, $colindex, userdate($finishval, '%Y-%m-%d %H:%M:%S', 99, false));
                         } else {
                             $worksheet->write_string($rowindex, $colindex, '-');
                         }
@@ -663,6 +723,40 @@ class grade_exporter {
     }
 
     /**
+     * Build column descriptor for a per-quiz exam Start time column.
+     *
+     * @param \stdClass $item quiz grade item.
+     * @return array
+     */
+    protected function make_timestart_column(\stdClass $item): array {
+        $header = get_string('exportgrades_col_timestart', 'local_examguard', $item->displayname);
+        return [
+            'type'   => 'timestart',
+            'itemid' => (int) $item->id,
+            'quizid' => (int) $item->iteminstance,
+            'header' => $header,
+            'width'  => max(20, min(34, \core_text::strlen($header) + 3)),
+        ];
+    }
+
+    /**
+     * Build column descriptor for a per-quiz exam Finish time column.
+     *
+     * @param \stdClass $item quiz grade item.
+     * @return array
+     */
+    protected function make_timefinish_column(\stdClass $item): array {
+        $header = get_string('exportgrades_col_timefinish', 'local_examguard', $item->displayname);
+        return [
+            'type'   => 'timefinish',
+            'itemid' => (int) $item->id,
+            'quizid' => (int) $item->iteminstance,
+            'header' => $header,
+            'width'  => max(20, min(34, \core_text::strlen($header) + 3)),
+        ];
+    }
+
+    /**
      * Build empty row structures when no quiz items are selected.
      *
      * @param \stdClass[] $users user records.
@@ -677,6 +771,8 @@ class grade_exporter {
                 'violations'         => [],
                 'frozen'             => [],
                 'tokenduration'      => [],
+                'timestart'          => [],
+                'timefinish'         => [],
                 'totalviolations'    => 0,
                 'totaltokenduration' => 0,
             ];
@@ -801,14 +897,15 @@ class grade_exporter {
     }
 
     /**
-     * Bulk-fetch real (non-preview) quiz participation from {quiz_attempts}.
+     * Bulk-fetch real (non-preview) quiz participation and start/finish timestamps from {quiz_attempts}.
      *
-     * Used to distinguish students who completed/started a quiz with 0 violations
-     * from students who never took that quiz ('-').
+     * Compensates for ExamGuard timer-freeze shifts (subtracting frozenseconds from timestart)
+     * so Start reflects each student's true original exam entry time, and tracks whether an
+     * attempt is currently still in progress.
      *
      * @param int[] $quizids selected quiz.id list.
      * @param int[] $userids target user.id list.
-     * @return array<int, array<int, bool>> map of [userid][quizid] => true.
+     * @return array<int, array<int, \stdClass>> map of [userid][quizid] => {timestart, timefinish, inprogress}.
      */
     protected function fetch_bulk_attempts(array $quizids, array $userids): array {
         global $DB;
@@ -818,15 +915,34 @@ class grade_exporter {
 
         foreach (array_chunk($userids, self::USER_CHUNK_SIZE) as $userchunk) {
             list($userinsql, $userparams) = $DB->get_in_or_equal($userchunk, SQL_PARAMS_NAMED, 'egqauser');
-            $sql = "SELECT DISTINCT userid, quiz
-                      FROM {quiz_attempts}
-                     WHERE preview = 0
-                       AND quiz $quizinsql
-                       AND userid $userinsql";
-            $rs = $DB->get_recordset_sql($sql, array_merge($quizparams, $userparams));
+            $params = array_merge(['egqainprog' => 'inprogress'], $quizparams, $userparams);
+            $sql = "SELECT qa.userid, qa.quiz,
+                           MIN(CASE WHEN qa.timestart > 0
+                                    THEN qa.timestart - COALESCE(p.frozenseconds, 0)
+                                    ELSE NULL END) AS firststart,
+                           MAX(CASE WHEN qa.timefinish > 0
+                                    THEN qa.timefinish
+                                    ELSE 0 END) AS lastfinish,
+                           MAX(CASE WHEN qa.state = :egqainprog
+                                    THEN 1
+                                    ELSE 0 END) AS hasinprogress
+                      FROM {quiz_attempts} qa
+                 LEFT JOIN {local_examguard_penalty} p
+                        ON p.attemptid = qa.id AND p.userid = qa.userid
+                     WHERE qa.preview = 0
+                       AND qa.quiz $quizinsql
+                       AND qa.userid $userinsql
+                  GROUP BY qa.userid, qa.quiz";
+            $rs = $DB->get_recordset_sql($sql, $params);
             try {
                 foreach ($rs as $rec) {
-                    $attempted[(int) $rec->userid][(int) $rec->quiz] = true;
+                    $start = ($rec->firststart !== null) ? max(0, (int) $rec->firststart) : 0;
+                    $finish = max(0, (int) $rec->lastfinish);
+                    $attempted[(int) $rec->userid][(int) $rec->quiz] = (object) [
+                        'timestart'  => $start,
+                        'timefinish' => $finish,
+                        'inprogress' => ((int) $rec->hasinprogress === 1),
+                    ];
                 }
             } finally {
                 $rs->close();

@@ -224,6 +224,45 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && $action !== '') {
         \core\notification::success(get_string('proctortoken_rotate_done', 'local_examguard'));
         redirect($pageurl);
     }
+
+    if ($action === 'approvelateentry' && $userid > 0) {
+        $latequizid = ($cmid > 0) ? $quizid : optional_param('latequizid', 0, PARAM_INT);
+        $targetquiz = ($latequizid > 0) ? $DB->get_record('quiz', ['id' => $latequizid]) : false;
+        if (!$targetquiz) {
+            \core\notification::error(get_string('lateentry_approve_failed', 'local_examguard'));
+            redirect($pageurl);
+        }
+
+        // Enforce strict course/quiz scope isolation when invoked from a scoped view.
+        if (($courseid > 0 && (int) $targetquiz->course !== $courseid)
+                || ($cmid > 0 && (int) $targetquiz->id !== $quizid)) {
+            throw new \moodle_exception('errornopermission', 'local_examguard');
+        }
+
+        $targetcm = get_coursemodule_from_instance('quiz', $targetquiz->id, $targetquiz->course, false, IGNORE_MISSING);
+        $targetctx = $targetcm
+            ? context_module::instance($targetcm->id)
+            : context_course::instance((int) $targetquiz->course);
+        if (!has_capability('local/examguard:manage', $targetctx)
+                && !has_capability('moodle/site:config', context_system::instance())) {
+            require_capability('local/examguard:manage', $targetctx);
+        }
+
+        $userrec = $DB->get_record('user', ['id' => $userid]);
+        $studentname = $userrec ? fullname($userrec) : ('#' . $userid);
+
+        if (\local_examguard\penalty_manager::approve_late_entry(
+                (int) $targetquiz->id,
+                $userid,
+                (int) $USER->id,
+                (int) $targetquiz->course,
+                $targetcm ? (int) $targetcm->id : 0)) {
+            \core\notification::success(get_string('lateentry_approve_done', 'local_examguard', s($studentname)));
+        } else {
+            \core\notification::error(get_string('lateentry_approve_failed', 'local_examguard'));
+        }
+        redirect($pageurl);
+    }
 }
 
 // Build the logs table early so download requests (CSV/Excel) send headers cleanly before HTML.
@@ -247,6 +286,17 @@ $activelocks = \local_examguard\penalty_manager::get_active_locked_penalties($co
 $totalactivelocks = ($q !== '')
     ? \local_examguard\penalty_manager::count_active_locked_penalties($courseid, $quizid)
     : count($activelocks);
+
+// Fetch students blocked by Late Entry Guard awaiting proctor attendance verification.
+$pendinglate = \local_examguard\penalty_manager::get_pending_late_entries($courseid, $quizid, $q);
+$totalpendinglate = ($q !== '')
+    ? \local_examguard\penalty_manager::count_pending_late_entries($courseid, $quizid)
+    : count($pendinglate);
+$singlequizlateenabled = false;
+if ($quizid > 0 && \local_examguard\penalty_manager::setting_bool('enabled', true)) {
+    $singlequizcfg = \local_examguard\penalty_manager::get_quiz_config($quizid);
+    $singlequizlateenabled = ($singlequizcfg !== null && (int) ($singlequizcfg->lateentryenabled ?? 0) === 1);
+}
 
 // Batch-preload leave / token-lock durations for all currently locked attempts (zero N+1).
 $activelockdurations = ['by_attempt' => [], 'by_log' => []];
@@ -276,8 +326,9 @@ if (!$cmid) {
                                       LEFT JOIN {local_examguard_logs} l ON l.quizid = q.id
                                       LEFT JOIN {local_examguard_quiz} eq ON eq.quizid = q.id AND eq.enabled = 1
                                       LEFT JOIN {local_examguard_penalty} p ON p.quizid = q.id
+                                      LEFT JOIN {local_examguard_lateentry} le ON le.quizid = q.id
                                           WHERE q.course = :courseid
-                                            AND (l.id IS NOT NULL OR eq.id IS NOT NULL OR p.id IS NOT NULL)
+                                            AND (l.id IS NOT NULL OR eq.id IS NOT NULL OR p.id IS NOT NULL OR le.id IS NOT NULL)
                                        ORDER BY q.name", ['courseid' => $courseid]);
     }
 }
@@ -521,6 +572,129 @@ if ($quizid > 0 && \local_examguard\penalty_manager::setting_bool('enabled', tru
                 . "})();";
         }
     }
+}
+
+// Build Late Entry Pending Verification Panel (shown whenever pending students exist or
+// when viewing a single quiz with Late Entry Guard enabled).
+$latepanel = '';
+if ($totalpendinglate > 0 || $singlequizlateenabled) {
+    $latebadgeclass = $totalpendinglate > 0
+        ? 'badge badge-danger bg-danger text-white ms-2'
+        : 'badge badge-secondary bg-secondary text-white ms-2';
+
+    $latepanel .= html_writer::start_div('card mb-4 border-warning shadow-sm examguard-lateentry-panel');
+    $latepanel .= html_writer::start_div('card-header bg-warning text-dark d-flex flex-wrap justify-content-between align-items-center gap-2');
+    $latepanel .= html_writer::div(
+        html_writer::tag('strong', get_string('lateentry_panel_heading', 'local_examguard'), ['class' => 'h5 mb-0'])
+        . ' '
+        . html_writer::span(get_string('lateentry_panel_badge', 'local_examguard', $totalpendinglate), $latebadgeclass),
+        'd-flex align-items-center flex-wrap'
+    );
+    $latepanel .= html_writer::link(
+        $pageurl,
+        get_string('activelocks_refresh', 'local_examguard'),
+        ['class' => 'btn btn-outline-dark btn-sm']
+    );
+    $latepanel .= html_writer::end_div(); // card-header.
+
+    $latepanel .= html_writer::start_div('card-body');
+    if (empty($pendinglate)) {
+        $latepanel .= html_writer::div(
+            get_string('lateentry_panel_empty', 'local_examguard'),
+            'text-muted mb-0'
+        );
+    } else {
+        $latepanel .= html_writer::start_div('table-responsive');
+        $latepanel .= html_writer::start_tag('table', ['class' => 'table table-sm table-striped table-hover mb-0']);
+        $latepanel .= html_writer::start_tag('thead');
+        $latepanel .= html_writer::start_tag('tr');
+        $latepanel .= html_writer::tag('th', get_string('th_student', 'local_examguard'));
+        if (!$cmid) {
+            $latepanel .= html_writer::tag('th', get_string('th_quiz', 'local_examguard'));
+        }
+        $latepanel .= html_writer::tag('th', get_string('lateentry_th_delay', 'local_examguard'));
+        $latepanel .= html_writer::tag('th', get_string('lateentry_th_recorded', 'local_examguard'));
+        if ($canmanage) {
+            $latepanel .= html_writer::tag('th', get_string('th_actions', 'local_examguard'));
+        }
+        $latepanel .= html_writer::end_tag('tr');
+        $latepanel .= html_writer::end_tag('thead');
+        $latepanel .= html_writer::start_tag('tbody');
+
+        foreach ($pendinglate as $entry) {
+            $studentname = fullname($entry);
+            $meta = s($entry->username);
+            if (!empty($entry->idnumber)) {
+                $meta .= ' &middot; ' . s($entry->idnumber);
+            }
+            $studentcell = html_writer::link(
+                new moodle_url('/user/profile.php', ['id' => (int) $entry->userid]),
+                s($studentname),
+                ['class' => 'font-weight-bold fw-bold']
+            ) . html_writer::div($meta, 'examguard-muted');
+
+            $delaycell = html_writer::span(
+                format_time(max(1, (int) $entry->lateseconds)),
+                'badge badge-danger bg-danger text-white'
+            );
+            $recordedcell = userdate((int) $entry->timecreated, get_string('strftimedatetimeshort', 'langconfig'));
+
+            $latepanel .= html_writer::start_tag('tr');
+            $latepanel .= html_writer::tag('td', $studentcell);
+            if (!$cmid) {
+                $quizlink = !empty($entry->cmid)
+                    ? html_writer::link(new moodle_url('/local/examguard/index.php', ['cmid' => (int) $entry->cmid]),
+                        format_string($entry->quizname))
+                    : format_string($entry->quizname);
+                $latepanel .= html_writer::tag('td', $quizlink);
+            }
+            $latepanel .= html_writer::tag('td', $delaycell);
+            $latepanel .= html_writer::tag('td', $recordedcell);
+
+            if ($canmanage) {
+                $confirmmsg = get_string('lateentry_approve_confirm', 'local_examguard', $studentname);
+                $approveform = html_writer::start_tag('form', [
+                    'method'   => 'post',
+                    'action'   => new moodle_url('/local/examguard/index.php'),
+                    'class'    => 'd-inline',
+                    'onsubmit' => 'return confirm(' . json_encode($confirmmsg,
+                        JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) . ');',
+                ]);
+                $approveform .= html_writer::empty_tag('input', ['type' => 'hidden', 'name' => 'sesskey', 'value' => sesskey()]);
+                $approveform .= html_writer::empty_tag('input', ['type' => 'hidden', 'name' => 'action', 'value' => 'approvelateentry']);
+                $approveform .= html_writer::empty_tag('input', ['type' => 'hidden', 'name' => 'latequizid', 'value' => (int) $entry->quizid]);
+                $approveform .= html_writer::empty_tag('input', ['type' => 'hidden', 'name' => 'userid', 'value' => (int) $entry->userid]);
+                if ($cmid > 0) {
+                    $approveform .= html_writer::empty_tag('input', ['type' => 'hidden', 'name' => 'cmid', 'value' => $cmid]);
+                } else if ($courseid > 0) {
+                    $approveform .= html_writer::empty_tag('input', ['type' => 'hidden', 'name' => 'courseid', 'value' => $courseid]);
+                }
+                if (!$cmid && $quizid > 0) {
+                    $approveform .= html_writer::empty_tag('input', ['type' => 'hidden', 'name' => 'quizid', 'value' => $quizid]);
+                }
+                if ($search !== '') {
+                    $approveform .= html_writer::empty_tag('input', ['type' => 'hidden', 'name' => 'search', 'value' => $search]);
+                }
+                if ($q !== '') {
+                    $approveform .= html_writer::empty_tag('input', ['type' => 'hidden', 'name' => 'q', 'value' => $q]);
+                }
+                $approveform .= html_writer::empty_tag('input', [
+                    'type'  => 'submit',
+                    'class' => 'btn btn-success btn-sm font-weight-bold fw-bold',
+                    'value' => get_string('lateentry_approve_btn', 'local_examguard'),
+                ]);
+                $approveform .= html_writer::end_tag('form');
+                $latepanel .= html_writer::tag('td', $approveform);
+            }
+            $latepanel .= html_writer::end_tag('tr');
+        }
+
+        $latepanel .= html_writer::end_tag('tbody');
+        $latepanel .= html_writer::end_tag('table');
+        $latepanel .= html_writer::end_div(); // table-responsive.
+    }
+    $latepanel .= html_writer::end_div(); // card-body.
+    $latepanel .= html_writer::end_div(); // card.
 }
 
 // Build Top Panel: "Sedang Terkunci Saat Ini" (Active Locks Panel).
@@ -950,6 +1124,9 @@ if ($canmonitortokens || $canexportgrades) {
 echo html_writer::div(get_string('reportintro', 'local_examguard'), 'alert alert-info');
 if ($tokencard !== '') {
     echo $tokencard;
+}
+if ($latepanel !== '') {
+    echo $latepanel;
 }
 echo $activepanel;
 echo $summaryhtml;

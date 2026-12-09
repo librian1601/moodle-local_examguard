@@ -306,6 +306,7 @@ class hook_listener {
      */
     protected static function is_static_or_helper_path(string $path): bool {
         if ($path === '/local/examguard/token.php'
+                || $path === '/local/examguard/lateentry.php'
                 || $path === '/local/examguard/ajax.php'
                 || $path === '/mod/quiz/autosave.ajax.php'
                 || $path === '/pluginfile.php'
@@ -491,6 +492,28 @@ class hook_listener {
                 return ['action' => 'allow'];
             }
 
+            // Server-side Late Entry Guard on attempt.php / summary.php (catches direct startattempt bypasses
+            // BEFORE setting $SESSION->local_examguard_active or exposing any question HTML).
+            $late = penalty_manager::evaluate_late_entry($quiz, (int) $cm->id, (int) $USER->id, $quizcfg, $now, $attempt);
+            if (!empty($late['blocked'])) {
+                penalty_manager::record_late_entry_block(
+                    $quiz,
+                    $cm,
+                    (int) $USER->id,
+                    (int) $late['lateseconds'],
+                    (int) $attempt->id,
+                    $now
+                );
+                return [
+                    'action' => 'redirect',
+                    'reason' => 'lateentry',
+                    'url'    => new \moodle_url('/local/examguard/lateentry.php', [
+                        'cmid'    => (int) $cm->id,
+                        'attempt' => (int) $attempt->id,
+                    ]),
+                ];
+            }
+
             $SESSION->local_examguard_active = [
                 'attemptid' => (int) $attempt->id,
                 'cmid'      => (int) $cm->id,
@@ -529,6 +552,11 @@ class hook_listener {
                 return ['action' => 'allow'];
             }
 
+            $quiz = $DB->get_record('quiz', ['id' => (int) $cm->instance]);
+            if (!$quiz) {
+                return ['action' => 'allow'];
+            }
+
             $attempt = $DB->get_record_sql(
                 "SELECT *
                    FROM {quiz_attempts}
@@ -545,17 +573,64 @@ class hook_listener {
                 IGNORE_MULTIPLE
             );
             if (!$attempt) {
+                // Server-side Late Entry Guard before student can start a new attempt on view.php.
+                $late = penalty_manager::evaluate_late_entry($quiz, (int) $cm->id, (int) $USER->id, $quizcfg, $now, null);
+                if (!empty($late['blocked'])) {
+                    penalty_manager::record_late_entry_block(
+                        $quiz,
+                        $cm,
+                        (int) $USER->id,
+                        (int) $late['lateseconds'],
+                        0,
+                        $now
+                    );
+                    return [
+                        'action' => 'redirect',
+                        'reason' => 'lateentry',
+                        'url'    => new \moodle_url('/local/examguard/lateentry.php', [
+                            'cmid' => (int) $cm->id,
+                        ]),
+                    ];
+                }
                 return ['action' => 'allow'];
             }
 
-            $quiz = $DB->get_record('quiz', ['id' => $attempt->quiz]);
-            if (!$quiz || self::is_attempt_expired($attempt, $quiz, (int) $cm->id, $now)) {
+            if (self::is_attempt_expired($attempt, $quiz, (int) $cm->id, $now)) {
                 return ['action' => 'allow'];
+            }
+
+            // If this in-progress attempt was started past the late-entry deadline and is still
+            // unapproved, route to lateentry.php rather than triggering a false attemptleave lock.
+            $late = penalty_manager::evaluate_late_entry($quiz, (int) $cm->id, (int) $USER->id, $quizcfg, $now, $attempt);
+            if (!empty($late['blocked'])) {
+                penalty_manager::record_late_entry_block(
+                    $quiz,
+                    $cm,
+                    (int) $USER->id,
+                    (int) $late['lateseconds'],
+                    (int) $attempt->id,
+                    $now
+                );
+                return [
+                    'action' => 'redirect',
+                    'reason' => 'lateentry',
+                    'url'    => new \moodle_url('/local/examguard/lateentry.php', [
+                        'cmid'    => (int) $cm->id,
+                        'attempt' => (int) $attempt->id,
+                    ]),
+                ];
             }
 
             $tokenenabled = !isset($quizcfg->tokenenabled) || ((int) $quizcfg->tokenenabled === 1);
             $activepage = max(0, (int) ($attempt->currentpage ?? 0));
             $state = penalty_manager::get_state((int) $attempt->id, (int) $USER->id);
+
+            // If proctor just approved late entry for an attempt that never triggered any penalty yet,
+            // allow clean continuation via view.php without firing a false reentry_from_view lock.
+            if (!empty($late['approved']) && !empty($late['record'])
+                    && (int) $late['record']->timeapproved >= ($now - 60) && !$state) {
+                return ['action' => 'allow'];
+            }
 
             $SESSION->local_examguard_active = [
                 'attemptid' => (int) $attempt->id,

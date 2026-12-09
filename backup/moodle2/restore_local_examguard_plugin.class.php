@@ -89,18 +89,31 @@ class restore_local_examguard_plugin extends restore_local_plugin {
                 \local_examguard\penalty_manager::DEFAULT_TOKENINTERVAL
             )
         );
+        $defaultlateenabled = \local_examguard\penalty_manager::setting_bool('lateentryenabled', false) ? 1 : 0;
+        $defaultlateminutes = max(
+            \local_examguard\penalty_manager::MIN_LATEENTRYMINUTES,
+            \local_examguard\penalty_manager::setting_int(
+                'lateentryminutes',
+                \local_examguard\penalty_manager::DEFAULT_LATEENTRYMINUTES
+            )
+        );
 
-        $enabled       = !empty($data->enabled) ? 1 : 0;
-        $penalty       = max(1, (int) ($data->penaltyseconds ?? $defaultpenalty));
-        $maxpenalty    = max($penalty, (int) ($data->maxpenaltyseconds ?? $defaultmaxpenalty));
-        $freeze        = max(0, (int) ($data->freezetimermax ?? $defaultfreeze));
-        $watermark     = isset($data->watermark) ? ((int) $data->watermark ? 1 : 0) : $defaultwatermark;
-        $rawlang       = isset($data->lang) ? (string) $data->lang : null;
-        $lang          = \local_examguard\lang_helper::resolve_lang($rawlang);
-        $tokenenabled  = isset($data->tokenenabled) ? ((int) $data->tokenenabled ? 1 : 0) : $defaulttokenenabled;
-        $tokeninterval = max(
+        $enabled          = !empty($data->enabled) ? 1 : 0;
+        $penalty          = max(1, (int) ($data->penaltyseconds ?? $defaultpenalty));
+        $maxpenalty       = max($penalty, (int) ($data->maxpenaltyseconds ?? $defaultmaxpenalty));
+        $freeze           = max(0, (int) ($data->freezetimermax ?? $defaultfreeze));
+        $watermark        = isset($data->watermark) ? ((int) $data->watermark ? 1 : 0) : $defaultwatermark;
+        $rawlang          = isset($data->lang) ? (string) $data->lang : null;
+        $lang             = \local_examguard\lang_helper::resolve_lang($rawlang);
+        $tokenenabled     = isset($data->tokenenabled) ? ((int) $data->tokenenabled ? 1 : 0) : $defaulttokenenabled;
+        $tokeninterval    = max(
             \local_examguard\penalty_manager::MIN_TOKENINTERVAL,
             (int) ($data->tokeninterval ?? $defaulttokeninterval)
+        );
+        $lateentryenabled = isset($data->lateentryenabled) ? ((int) $data->lateentryenabled ? 1 : 0) : $defaultlateenabled;
+        $lateentryminutes = max(
+            \local_examguard\penalty_manager::MIN_LATEENTRYMINUTES,
+            (int) ($data->lateentryminutes ?? $defaultlateminutes)
         );
 
         $config = (object) [
@@ -112,6 +125,8 @@ class restore_local_examguard_plugin extends restore_local_plugin {
             'lang'              => $lang,
             'tokenenabled'      => $tokenenabled,
             'tokeninterval'     => $tokeninterval,
+            'lateentryenabled'  => $lateentryenabled,
+            'lateentryminutes'  => $lateentryminutes,
         ];
 
         $quizid = method_exists($this->task, 'get_activityid') ? (int) $this->task->get_activityid() : 0;
@@ -169,6 +184,8 @@ class restore_local_examguard_plugin extends restore_local_plugin {
             $existing->tokenenabled      = $config->tokenenabled;
             $existing->tokeninterval     = $config->tokeninterval;
             $existing->tokensecret       = $freshsecret;
+            $existing->lateentryenabled  = $config->lateentryenabled;
+            $existing->lateentryminutes  = $config->lateentryminutes;
             $existing->timemodified      = $now;
             $DB->update_record('local_examguard_quiz', $existing);
         } else {
@@ -183,6 +200,8 @@ class restore_local_examguard_plugin extends restore_local_plugin {
                 'tokenenabled'      => $config->tokenenabled,
                 'tokeninterval'     => $config->tokeninterval,
                 'tokensecret'       => $freshsecret,
+                'lateentryenabled'  => $config->lateentryenabled,
+                'lateentryminutes'  => $config->lateentryminutes,
                 'timecreated'       => $now,
                 'timemodified'      => $now,
             ]);

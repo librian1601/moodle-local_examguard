@@ -71,6 +71,15 @@ class provider implements \core_privacy\local\metadata\provider, core_userlist_p
             'tokenlocktime' => 'privacy:metadata:local_examguard_penalty:tokenlocktime',
         ], 'privacy:metadata:local_examguard_penalty');
 
+        $collection->add_database_table('local_examguard_lateentry', [
+            'userid' => 'privacy:metadata:local_examguard_lateentry:userid',
+            'status' => 'privacy:metadata:local_examguard_lateentry:status',
+            'lateseconds' => 'privacy:metadata:local_examguard_lateentry:lateseconds',
+            'approvedby' => 'privacy:metadata:local_examguard_lateentry:approvedby',
+            'timeapproved' => 'privacy:metadata:local_examguard_lateentry:timeapproved',
+            'timecreated' => 'privacy:metadata:local_examguard_lateentry:timecreated',
+        ], 'privacy:metadata:local_examguard_lateentry');
+
         return $collection;
     }
 
@@ -95,6 +104,12 @@ class provider implements \core_privacy\local\metadata\provider, core_userlist_p
                  WHERE ctx.contextlevel = :contextlevel AND p.userid = :userid";
         $contextlist->add_from_sql($sql, ['contextlevel' => CONTEXT_COURSE, 'userid' => $userid]);
 
+        $sql = "SELECT ctx.id
+                  FROM {context} ctx
+                  JOIN {local_examguard_lateentry} le ON le.courseid = ctx.instanceid
+                 WHERE ctx.contextlevel = :contextlevel AND le.userid = :userid";
+        $contextlist->add_from_sql($sql, ['contextlevel' => CONTEXT_COURSE, 'userid' => $userid]);
+
         return $contextlist;
     }
 
@@ -114,6 +129,8 @@ class provider implements \core_privacy\local\metadata\provider, core_userlist_p
             "SELECT userid FROM {local_examguard_logs} WHERE courseid = :courseid", $params);
         $userlist->add_from_sql('userid',
             "SELECT userid FROM {local_examguard_penalty} WHERE courseid = :courseid", $params);
+        $userlist->add_from_sql('userid',
+            "SELECT userid FROM {local_examguard_lateentry} WHERE courseid = :courseid", $params);
     }
 
     /**
@@ -181,6 +198,29 @@ class provider implements \core_privacy\local\metadata\provider, core_userlist_p
                     (object) ['states' => $data]
                 );
             }
+
+            $lateentries = $DB->get_records_sql("SELECT le.*, q.name AS quizname
+                                                   FROM {local_examguard_lateentry} le
+                                              LEFT JOIN {quiz} q ON q.id = le.quizid
+                                                  WHERE le.courseid = :courseid AND le.userid = :userid
+                                               ORDER BY le.timecreated ASC", $params);
+            if ($lateentries) {
+                $data = [];
+                foreach ($lateentries as $entry) {
+                    $data[] = (object) [
+                        'quiz' => $entry->quizname,
+                        'status' => ((int) $entry->status === 1) ? 'approved' : 'blocked',
+                        'lateseconds' => (int) $entry->lateseconds,
+                        'approvedby' => (int) $entry->approvedby,
+                        'timeapproved' => !empty($entry->timeapproved) ? transform::datetime($entry->timeapproved) : '',
+                        'timecreated' => transform::datetime($entry->timecreated),
+                    ];
+                }
+                writer::with_context($context)->export_data(
+                    [get_string('privacy:path:lateentry', 'local_examguard')],
+                    (object) ['lateentries' => $data]
+                );
+            }
         }
     }
 
@@ -203,6 +243,7 @@ class provider implements \core_privacy\local\metadata\provider, core_userlist_p
 
         $DB->delete_records('local_examguard_logs', ['courseid' => $context->instanceid]);
         $DB->delete_records('local_examguard_penalty', ['courseid' => $context->instanceid]);
+        $DB->delete_records('local_examguard_lateentry', ['courseid' => $context->instanceid]);
 
         // Batch-remove any legacy penalty preferences for attempts in this course context.
         $prefnames = [];
@@ -245,6 +286,10 @@ class provider implements \core_privacy\local\metadata\provider, core_userlist_p
                 'userid' => $userid,
             ]);
             $DB->delete_records('local_examguard_penalty', [
+                'courseid' => $context->instanceid,
+                'userid' => $userid,
+            ]);
+            $DB->delete_records('local_examguard_lateentry', [
                 'courseid' => $context->instanceid,
                 'userid' => $userid,
             ]);
@@ -295,6 +340,8 @@ class provider implements \core_privacy\local\metadata\provider, core_userlist_p
         $DB->delete_records_select('local_examguard_logs',
             "courseid = :courseid AND userid $insql", $params);
         $DB->delete_records_select('local_examguard_penalty',
+            "courseid = :courseid AND userid $insql", $params);
+        $DB->delete_records_select('local_examguard_lateentry',
             "courseid = :courseid AND userid $insql", $params);
 
         $prefnames = [];

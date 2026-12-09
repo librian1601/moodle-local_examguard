@@ -278,6 +278,33 @@ function local_examguard_coursemodule_standard_elements($formwrapper, $mform) {
     $mform->hideIf('examguard_tokeninterval', 'examguard_enabled', 'eq', 0);
     $mform->hideIf('examguard_tokeninterval', 'examguard_tokenenabled', 'eq', 0);
 
+    // ── lateentryenabled (Yes / No) ──────────────────────────────────────
+    $defaultlateentryenabled = \local_examguard\penalty_manager::setting_bool('lateentryenabled', false) ? 1 : 0;
+    $mform->addElement('select', 'examguard_lateentryenabled',
+        get_string('quiz_lateentryenabled', 'local_examguard'),
+        [0 => get_string('no'), 1 => get_string('yes')]);
+    $mform->addHelpButton('examguard_lateentryenabled', 'quiz_lateentryenabled', 'local_examguard');
+    $mform->setDefault('examguard_lateentryenabled', $defaultlateentryenabled);
+    $mform->setType('examguard_lateentryenabled', PARAM_INT);
+    $mform->hideIf('examguard_lateentryenabled', 'examguard_enabled', 'eq', 0);
+
+    // ── lateentryminutes (minutes, min 1) ────────────────────────────────
+    $defaultlateentryminutes = max(
+        \local_examguard\penalty_manager::MIN_LATEENTRYMINUTES,
+        \local_examguard\penalty_manager::setting_int(
+            'lateentryminutes',
+            \local_examguard\penalty_manager::DEFAULT_LATEENTRYMINUTES
+        )
+    );
+    $mform->addElement('text', 'examguard_lateentryminutes',
+        get_string('quiz_lateentryminutes', 'local_examguard'));
+    $mform->addHelpButton('examguard_lateentryminutes', 'quiz_lateentryminutes', 'local_examguard');
+    $mform->setDefault('examguard_lateentryminutes', $defaultlateentryminutes);
+    $mform->setType('examguard_lateentryminutes', PARAM_INT);
+    $mform->addRule('examguard_lateentryminutes', null, 'numeric', null, 'client');
+    $mform->hideIf('examguard_lateentryminutes', 'examguard_enabled', 'eq', 0);
+    $mform->hideIf('examguard_lateentryminutes', 'examguard_lateentryenabled', 'eq', 0);
+
     // ── Pre-populate when editing an existing quiz ────────────────────────
     $quizid = 0;
     if (method_exists($formwrapper, 'get_instance')) {
@@ -300,6 +327,8 @@ function local_examguard_coursemodule_standard_elements($formwrapper, $mform) {
             $mform->setDefault('examguard_lang',              isset($existing->lang) ? $existing->lang : $defaultlang);
             $mform->setDefault('examguard_tokenenabled',      isset($existing->tokenenabled) ? (int) $existing->tokenenabled : $defaulttokenenabled);
             $mform->setDefault('examguard_tokeninterval',     isset($existing->tokeninterval) ? max(\local_examguard\penalty_manager::MIN_TOKENINTERVAL, (int) $existing->tokeninterval) : $defaulttokeninterval);
+            $mform->setDefault('examguard_lateentryenabled',  isset($existing->lateentryenabled) ? (int) $existing->lateentryenabled : $defaultlateentryenabled);
+            $mform->setDefault('examguard_lateentryminutes',  isset($existing->lateentryminutes) ? max(\local_examguard\penalty_manager::MIN_LATEENTRYMINUTES, (int) $existing->lateentryminutes) : $defaultlateentryminutes);
         }
     }
 }
@@ -350,6 +379,14 @@ function local_examguard_coursemodule_edit_post_actions($data, $course) {
             \local_examguard\penalty_manager::DEFAULT_TOKENINTERVAL
         )
     );
+    $defaultlateentryenabled = \local_examguard\penalty_manager::setting_bool('lateentryenabled', false) ? 1 : 0;
+    $defaultlateentryminutes = max(
+        \local_examguard\penalty_manager::MIN_LATEENTRYMINUTES,
+        \local_examguard\penalty_manager::setting_int(
+            'lateentryminutes',
+            \local_examguard\penalty_manager::DEFAULT_LATEENTRYMINUTES
+        )
+    );
 
     $now           = time();
     $enabled       = (int) ($data->examguard_enabled ?? 0);
@@ -364,6 +401,13 @@ function local_examguard_coursemodule_edit_post_actions($data, $course) {
         \local_examguard\penalty_manager::MIN_TOKENINTERVAL,
         (int) ($data->examguard_tokeninterval ?? $defaulttokeninterval)
     );
+    $lateentryenabled = isset($data->examguard_lateentryenabled)
+        ? ((int) $data->examguard_lateentryenabled ? 1 : 0)
+        : $defaultlateentryenabled;
+    $lateentryminutes = max(
+        \local_examguard\penalty_manager::MIN_LATEENTRYMINUTES,
+        (int) ($data->examguard_lateentryminutes ?? $defaultlateentryminutes)
+    );
 
     $existing = $DB->get_record('local_examguard_quiz', ['quizid' => $quizid]);
     if ($existing) {
@@ -375,6 +419,8 @@ function local_examguard_coursemodule_edit_post_actions($data, $course) {
         $existing->lang              = $lang;
         $existing->tokenenabled      = $tokenenabled;
         $existing->tokeninterval     = $tokeninterval;
+        $existing->lateentryenabled  = $lateentryenabled;
+        $existing->lateentryminutes  = $lateentryminutes;
         if (($enabled === 1 || $tokenenabled === 1) && empty($existing->tokensecret)) {
             $existing->tokensecret = \local_examguard\penalty_manager::generate_token_secret();
         }
@@ -395,6 +441,8 @@ function local_examguard_coursemodule_edit_post_actions($data, $course) {
             'tokenenabled'      => $tokenenabled,
             'tokeninterval'     => $tokeninterval,
             'tokensecret'       => $secret,
+            'lateentryenabled'  => $lateentryenabled,
+            'lateentryminutes'  => $lateentryminutes,
             'timecreated'       => $now,
             'timemodified'      => $now,
         ]);

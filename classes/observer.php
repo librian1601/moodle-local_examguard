@@ -50,6 +50,67 @@ class observer {
         }
 
         $DB->delete_records('local_examguard_quiz', ['quizid' => $quizid]);
+        $DB->delete_records('local_examguard_lateentry', ['quizid' => $quizid]);
+    }
+
+    /**
+     * Catch direct POST bypasses to /mod/quiz/startattempt.php (or stale view.php tabs)
+     * when a student starts a quiz attempt past the configured Late Entry Guard deadline.
+     *
+     * Records a pending block in local_examguard_lateentry so the immediately following
+     * redirect to /mod/quiz/attempt.php routes the student to lateentry.php before any
+     * question HTML is rendered.
+     *
+     * @param \mod_quiz\event\attempt_started $event attempt started event.
+     */
+    public static function attempt_started(\mod_quiz\event\attempt_started $event): void {
+        global $DB;
+
+        $attemptid = (int) $event->objectid;
+        $userid = (int) $event->relateduserid;
+        if ($userid <= 0) {
+            $userid = (int) $event->userid;
+        }
+        if ($attemptid <= 0 || $userid <= 0 || is_siteadmin($userid)) {
+            return;
+        }
+        if (!penalty_manager::setting_bool('enabled', true)) {
+            return;
+        }
+
+        try {
+            $attempt = $DB->get_record('quiz_attempts', ['id' => $attemptid]);
+            if (!$attempt || !empty($attempt->preview)) {
+                return;
+            }
+            $quizcfg = penalty_manager::get_quiz_config((int) $attempt->quiz);
+            if ($quizcfg === null || (int) ($quizcfg->lateentryenabled ?? 0) !== 1) {
+                return;
+            }
+            $quiz = $DB->get_record('quiz', ['id' => $attempt->quiz]);
+            if (!$quiz) {
+                return;
+            }
+            $cm = get_coursemodule_from_instance('quiz', $quiz->id, $quiz->course, false, IGNORE_MISSING);
+            if (!$cm) {
+                return;
+            }
+
+            $now = time();
+            $late = penalty_manager::evaluate_late_entry($quiz, (int) $cm->id, $userid, $quizcfg, $now, $attempt);
+            if (!empty($late['blocked'])) {
+                penalty_manager::record_late_entry_block(
+                    $quiz,
+                    $cm,
+                    $userid,
+                    (int) $late['lateseconds'],
+                    $attemptid,
+                    $now
+                );
+            }
+        } catch (\Throwable $e) {
+            debugging('local_examguard: attempt_started late-entry check failed: ' . $e->getMessage(), DEBUG_DEVELOPER);
+        }
     }
 
     /**

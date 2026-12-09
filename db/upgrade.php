@@ -169,5 +169,47 @@ function xmldb_local_examguard_upgrade($oldversion) {
         upgrade_plugin_savepoint(true, 2026120400, 'local', 'examguard');
     }
 
+    if ($oldversion < 2026121000) {
+        // Add per-quiz Late Entry Guard settings to local_examguard_quiz.
+        $quiztable = new xmldb_table('local_examguard_quiz');
+
+        $fieldlateenabled = new xmldb_field('lateentryenabled', XMLDB_TYPE_INTEGER, '1', null, XMLDB_NOTNULL, null, '0', 'tokensecret');
+        if (!$dbman->field_exists($quiztable, $fieldlateenabled)) {
+            $dbman->add_field($quiztable, $fieldlateenabled);
+        }
+
+        $fieldlateminutes = new xmldb_field('lateentryminutes', XMLDB_TYPE_INTEGER, '10', null, XMLDB_NOTNULL, null, '10', 'lateentryenabled');
+        if (!$dbman->field_exists($quiztable, $fieldlateminutes)) {
+            $dbman->add_field($quiztable, $fieldlateminutes);
+        }
+
+        // Create local_examguard_lateentry table for blocked late entrants & proctor approvals.
+        $latetable = new xmldb_table('local_examguard_lateentry');
+        $latetable->add_field('id',           XMLDB_TYPE_INTEGER, '10', null, XMLDB_NOTNULL, XMLDB_SEQUENCE);
+        $latetable->add_field('userid',       XMLDB_TYPE_INTEGER, '10', null, XMLDB_NOTNULL, null, '0');
+        $latetable->add_field('courseid',     XMLDB_TYPE_INTEGER, '10', null, XMLDB_NOTNULL, null, '0');
+        $latetable->add_field('cmid',         XMLDB_TYPE_INTEGER, '10', null, XMLDB_NOTNULL, null, '0');
+        $latetable->add_field('quizid',       XMLDB_TYPE_INTEGER, '10', null, XMLDB_NOTNULL, null, '0');
+        $latetable->add_field('attemptid',    XMLDB_TYPE_INTEGER, '10', null, XMLDB_NOTNULL, null, '0');
+        $latetable->add_field('status',       XMLDB_TYPE_INTEGER, '1',  null, XMLDB_NOTNULL, null, '0');
+        $latetable->add_field('lateseconds',  XMLDB_TYPE_INTEGER, '10', null, XMLDB_NOTNULL, null, '0');
+        $latetable->add_field('approvedby',   XMLDB_TYPE_INTEGER, '10', null, XMLDB_NOTNULL, null, '0');
+        $latetable->add_field('timeapproved', XMLDB_TYPE_INTEGER, '10', null, XMLDB_NOTNULL, null, '0');
+        $latetable->add_field('timecreated',  XMLDB_TYPE_INTEGER, '10', null, XMLDB_NOTNULL, null, '0');
+        $latetable->add_field('timemodified', XMLDB_TYPE_INTEGER, '10', null, XMLDB_NOTNULL, null, '0');
+
+        $latetable->add_key('primary', XMLDB_KEY_PRIMARY, ['id']);
+        $latetable->add_index('quizid_userid', XMLDB_INDEX_UNIQUE, ['quizid', 'userid']);
+        $latetable->add_index('quizid_status', XMLDB_INDEX_NOTUNIQUE, ['quizid', 'status']);
+        $latetable->add_index('courseid_status', XMLDB_INDEX_NOTUNIQUE, ['courseid', 'status']);
+        $latetable->add_index('userid', XMLDB_INDEX_NOTUNIQUE, ['userid']);
+
+        if (!$dbman->table_exists($latetable)) {
+            $dbman->create_table($latetable);
+        }
+
+        upgrade_plugin_savepoint(true, 2026121000, 'local', 'examguard');
+    }
+
     return true;
 }

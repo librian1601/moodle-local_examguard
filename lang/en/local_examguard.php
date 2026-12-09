@@ -56,6 +56,10 @@ $string['tokenenabled'] = 'Require rotating Re-entry Token when leaving exam pag
 $string['tokenenabled_desc'] = 'Default setting for quizzes. When enabled, a student who leaves the active exam page (via back button, URL bar, breadcrumb, logout, or reopening the tab) is locked behind a server-side Re-entry Token gate until they enter the current invigilator token or an invigilator resets their lock.';
 $string['tokeninterval'] = 'Re-entry Token rotation interval (seconds)';
 $string['tokeninterval_desc'] = 'Default lifetime of each rotating Re-entry Token in seconds (minimum 60, default 300 = 5 minutes). Deterministic across load-balanced servers without requiring cron.';
+$string['lateentryenabled'] = 'Enable Late Entry Guard by default';
+$string['lateentryenabled_desc'] = 'Default setting for quizzes. When enabled on a quiz that has an Open time configured, students who enter past the allowed entry window are blocked until an invigilator verifies attendance and unlocks access.';
+$string['lateentryminutes'] = 'Default late entry limit (minutes)';
+$string['lateentryminutes_desc'] = 'Default number of minutes after the quiz open time (honouring user/group overrides) during which students may start the exam without invigilator approval. Default 10 minutes.';
 
 // Settings: DOM poisoning.
 $string['settingsheading_dom'] = 'AI assistant and copy-scraper poisoning';
@@ -130,6 +134,8 @@ $string['eventtype_manualunlock'] = 'Manually unlocked';
 $string['eventtype_manualreset'] = 'Penalty reset by proctor';
 $string['eventtype_attemptleave'] = 'Left exam page (escape blocked)';
 $string['eventtype_tokenunlock'] = 'Unlocked via Re-entry Token';
+$string['eventtype_lateentry'] = 'Blocked: Late exam entry';
+$string['eventtype_lateentryallow'] = 'Late entry approved by proctor';
 $string['eventtype_unknown'] = 'Other';
 
 // JavaScript strings (injected as JSON into the attempt page).
@@ -184,6 +190,12 @@ $string['quiz_tokenenabled_help']   = 'When enabled, if a student leaves the act
 $string['quiz_tokeninterval']       = 'Re-entry Token rotation interval (seconds)';
 $string['quiz_tokeninterval_desc']  = 'How often the Re-entry Token rotates automatically in seconds (minimum 60, default 300 = 5 minutes).';
 $string['quiz_tokeninterval_help']  = 'Duration in seconds before the 6-character Re-entry Token rotates automatically. Minimum is 60 seconds; default is 300 seconds (5 minutes).';
+$string['quiz_lateentryenabled']      = 'Enable Late Entry limit';
+$string['quiz_lateentryenabled_desc'] = 'Block students who enter the quiz after the entry window has passed until an invigilator unlocks access.';
+$string['quiz_lateentryenabled_help'] = 'Requires the quiz "Open the quiz" timing setting to be configured (also honours group and user overrides). Students arriving after the allowed entry window are blocked and flagged for invigilator attendance verification.';
+$string['quiz_lateentryminutes']      = 'Late entry limit after exam opens (minutes)';
+$string['quiz_lateentryminutes_desc'] = 'Maximum minutes after the quiz open time allowed to start the exam (minimum 1, default 10).';
+$string['quiz_lateentryminutes_help'] = 'Number of minutes after the quiz open time (including group/user overrides) before late students are blocked and required to report to the invigilator.';
 $string['domswap_placeholder']      = '[Exam Access Temporarily Blocked by Security System - Return Focus to Exam Screen]';
 $string['duplicatetab_title']       = 'Quiz Already Open in Another Tab';
 $string['duplicatetab_desc']        = 'You already have this quiz open in another tab. Please return to the active exam tab, or close that tab and click the button below to continue here.';
@@ -223,6 +235,24 @@ $string['tokengate_empty']                = 'Please enter the 6-character Re-ent
 $string['tokengate_invalid']              = 'Invalid or expired Re-entry Token. Please ask your invigilator for the active token.';
 $string['tokengate_ratelimited']          = 'Too many failed token attempts. Please wait {$a} seconds before trying again.';
 $string['tokengate_autounlock_hint']      = 'If the invigilator unlocks your attempt from the proctor dashboard, this page will resume your exam automatically.';
+
+// Late Entry Guard (student gate & proctor dashboard).
+$string['lateentry_title']                = 'Late Exam Entry Blocked';
+$string['lateentry_alert']                = 'You are late to enter the exam and are flagged for potential cheating. Please report to the invigilator to unlock access by matching the attendance list.';
+$string['lateentry_deadline_info']        = 'Allowed entry deadline: {$a}';
+$string['lateentry_delay_info']           = 'Recorded delay: {$a}';
+$string['lateentry_autounlock_hint']      = 'Once the invigilator verifies your attendance and unlocks access from the proctor dashboard, this page will automatically redirect you into the exam.';
+$string['lateentry_check_btn']            = 'Check Access Status';
+$string['lateentry_back_course']          = 'Back to Course';
+$string['lateentry_panel_heading']        = 'Late Entry — Pending Invigilator Verification';
+$string['lateentry_panel_badge']          = 'Waiting: {$a} student(s)';
+$string['lateentry_panel_empty']          = 'No students are currently blocked for late entry.';
+$string['lateentry_th_delay']             = 'Entry delay';
+$string['lateentry_th_recorded']          = 'Blocked at';
+$string['lateentry_approve_btn']          = 'Unlock Access';
+$string['lateentry_approve_confirm']      = 'Unlock late exam entry for {$a} after matching the attendance list?';
+$string['lateentry_approve_done']         = 'Late exam entry unlocked for {$a}.';
+$string['lateentry_approve_failed']       = 'Could not unlock late entry access for this student.';
 $string['proctortoken_heading']           = 'Re-entry Token (Auto-rotating)';
 $string['proctortoken_subtitle']          = 'Give this code only to verified students who were locked after leaving the exam page.';
 $string['proctortoken_countdown']         = 'Rotates automatically in {$a}';
@@ -357,5 +387,13 @@ $string['privacy:metadata:local_examguard_penalty:firstpenalty'] = 'Timestamp of
 $string['privacy:metadata:local_examguard_penalty:lastpenalty'] = 'Timestamp of the most recent recorded penalty on this attempt.';
 $string['privacy:metadata:local_examguard_penalty:tokenlocked'] = 'Whether the attempt is currently locked awaiting an invigilator Re-entry Token.';
 $string['privacy:metadata:local_examguard_penalty:tokenlocktime'] = 'Timestamp when the attempt was locked awaiting a Re-entry Token.';
+$string['privacy:metadata:local_examguard_lateentry'] = 'Late exam entry block and invigilator approval records per quiz.';
+$string['privacy:metadata:local_examguard_lateentry:userid'] = 'The student who attempted to enter the exam after the allowed window.';
+$string['privacy:metadata:local_examguard_lateentry:status'] = 'Approval status (0 = blocked pending verification, 1 = unlocked by invigilator).';
+$string['privacy:metadata:local_examguard_lateentry:lateseconds'] = 'Number of seconds past the allowed entry deadline when blocked.';
+$string['privacy:metadata:local_examguard_lateentry:approvedby'] = 'The invigilator or teacher user ID who unlocked late entry access.';
+$string['privacy:metadata:local_examguard_lateentry:timeapproved'] = 'Timestamp when late entry access was unlocked.';
+$string['privacy:metadata:local_examguard_lateentry:timecreated'] = 'Timestamp when the late entry block was first recorded.';
 $string['privacy:path:logs'] = 'ExamGuard violations';
 $string['privacy:path:penalty'] = 'ExamGuard penalty state';
+$string['privacy:path:lateentry'] = 'ExamGuard late entry records';

@@ -326,6 +326,12 @@ class logs_table extends \table_sql {
         if ($row->eventtype === 'tokenunlock') {
             return \html_writer::span(s($label), 'badge badge-success bg-success text-white');
         }
+        if ($row->eventtype === 'lateentry') {
+            return \html_writer::span(s($label), 'badge badge-danger bg-danger text-white');
+        }
+        if ($row->eventtype === 'lateentryallow') {
+            return \html_writer::span(s($label), 'badge badge-info bg-info text-white');
+        }
 
         return s($label);
     }

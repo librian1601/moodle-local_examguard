@@ -1,6 +1,6 @@
 # ExamGuard (`local_examguard`)
 
-**Version:** 1.3.6 | **Compatibility:** Moodle 4.4 – 4.5 | **License:** GNU GPL v3.0 or later
+**Version:** 1.4.0 | **Compatibility:** Moodle 4.4 – 4.5 | **License:** GNU GPL v3.0 or later
 
 ExamGuard is a server-enforced anti-cheating, rotating re-entry token, and proctoring monitor for Moodle quiz attempts. It activates strictly for quizzes where ExamGuard is enabled, and ships as plain PHP, CSS, and vanilla ES5 JavaScript — no Node/Grunt build step is required.
 
@@ -87,6 +87,8 @@ ExamGuard is a server-enforced anti-cheating, rotating re-entry token, and proct
 | `headlock` | On (`1`) | Hide quiz content before JS loads when reloading a locked attempt. |
 | `tokenenabled` | On (`1`) | Default toggle requiring a rotating Re-entry Token when leaving an active exam page. |
 | `tokeninterval` | `300` | Default Re-entry Token rotation interval in seconds (minimum `60`). |
+| `lateentryenabled` | Off (`0`) | Default toggle enforcing a late-entry cutoff after quiz open time. |
+| `lateentryminutes` | `10` | Default allowed entry window in minutes after quiz open time (minimum `1`). |
 | `trapenabled` / `traptext` | On | Inject hidden adversarial AI prompt traps inside `.qtext`. |
 | `zwspenabled` | On (`1`) | Obfuscate question text with zero-width spaces. |
 | `blockcopy` | On (`1`) | Block copy, cut, paste, drag, selection, and right-click. |
@@ -107,6 +109,8 @@ ExamGuard is a server-enforced anti-cheating, rotating re-entry token, and proct
 | `examguard_lang` | Global (`id`) | Display language for student alerts/overlays (`id`, `en`, `auto`). |
 | `examguard_tokenenabled` | Global (`1`) | Require rotating Re-entry Token when leaving the exam page in this quiz. |
 | `examguard_tokeninterval` | Global (`300`) | Re-entry Token rotation interval in seconds (`>= 60`) for this quiz. |
+| `examguard_lateentryenabled` | Global (`0`) | Enable Late Entry Guard to block students entering past the allowed window after quiz open time. |
+| `examguard_lateentryminutes` | Global (`10`) | Maximum minutes after quiz open time (`>= 1`) a student may enter without proctor approval. |
 
 ---
 
@@ -167,6 +171,11 @@ Proctors and administrators can open the dashboard and tools from multiple scope
 ---
 
 ## Changelog
+
+### v1.4.0 (Build: 20261210)
+- **Dynamic Per-Quiz Late Entry Guard (`lib.php`, `settings.php`, `db/install.xml`, `db/upgrade.php`, `backup/moodle2/`):** Added optional per-quiz toggle (`examguard_lateentryenabled`, default Off) and customizable entry window (`examguard_lateentryminutes`, default 10 minutes, min 1) with global defaults, Moodle 2 backup/restore support, and Privacy API coverage (`local_examguard_lateentry`).
+- **Server-Side Anti-Bypass Enforcement (`classes/penalty_manager.php`, `classes/hook_listener.php`, `classes/observer.php`):** Enforces late-entry cutoff on `/mod/quiz/view.php`, `/mod/quiz/attempt.php`, `/mod/quiz/summary.php`, and `\mod_quiz\event\attempt_started` (blocking stale-tab or direct `startattempt.php` bypasses before any question HTML renders), while automatically honouring Moodle **User/Group Overrides** (`quiz_update_effective_access`), existing on-time/finished attempts (with `frozenseconds` compensation), closed quizzes, and teachers/proctors.
+- **Student Gate & Proctor Attendance Unlock (`lateentry.php`, `index.php`, `classes/ajax_handler.php`, `classes/table/logs_table.php`):** Displays a clear warning alert instructing late students to report to the invigilator to match the attendance list, adds a **"Terlambat Masuk Ujian (Menunggu Verifikasi Pengawas)"** panel with 1-click **Buka Akses** (`approvelateentry`) on `index.php` plus `lateentry`/`lateentryallow` audit badges, and polls `action=lateentrystatus` every 5 seconds (strict vanilla ES5) to redirect students into the exam automatically once unlocked.
 
 ### v1.3.6 (Build: 20261204)
 - **Excel Export Exam Start & Finish Columns (`export_grades.php` & `classes/grade_exporter.php`):** Added per-quiz **Start** and **Finish** timestamp columns (`YYYY-MM-DD HH:MM:SS`, sortable chronologically in Excel) to help teachers spot staggered entry and fast-finish patterns without extra SQL queries; automatically compensates `quiz_attempts.timestart` by subtracting ExamGuard's `frozenseconds` shift to preserve true exam start times, shows localized `In progress` / `Sedang mengerjakan` for active attempts, and writes `'-'` for non-participants.

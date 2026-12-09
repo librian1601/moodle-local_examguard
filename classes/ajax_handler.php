@@ -85,6 +85,12 @@ class ajax_handler {
                 self::respond(200, $payload);
             }
 
+            // Student status polling endpoint for Late Entry Guard gate (lateentry.php).
+            if ($action === 'lateentrystatus') {
+                $payload = self::get_late_entry_status_payload($cmid, $attemptid);
+                self::respond(200, $payload);
+            }
+
             if ($attemptid <= 0 || $action === '') {
                 throw new \moodle_exception('errorinvalidattempt', 'local_examguard');
             }
@@ -498,6 +504,64 @@ class ajax_handler {
             'remaining'  => $token['remaining'],
             'servernow'  => $token['servernow'],
             'servertime' => $token['servernow'],
+        ];
+    }
+
+    /**
+     * Evaluate the current student's Late Entry Guard status for polling on lateentry.php.
+     *
+     * Releases the PHP session lock immediately after authentication and never exposes
+     * data belonging to other users.
+     *
+     * @param int $cmid quiz course module id.
+     * @param int $attemptid optional quiz attempt id.
+     * @param int|null $now optional server timestamp override for testing.
+     * @return array JSON-ready payload.
+     */
+    public static function get_late_entry_status_payload(int $cmid, int $attemptid = 0, ?int $now = null): array {
+        global $DB, $USER;
+
+        if ($cmid <= 0) {
+            throw new \moodle_exception('errorinvalidattempt', 'local_examguard');
+        }
+
+        list($course, $cm) = get_course_and_cm_from_cmid($cmid, 'quiz');
+        $quiz = $DB->get_record('quiz', ['id' => (int) $cm->instance]);
+        if (!$quiz) {
+            throw new \moodle_exception('errorinvalidattempt', 'local_examguard');
+        }
+
+        require_login($course, false, $cm, false, true);
+
+        $context = \context_module::instance($cm->id);
+        if (!has_capability('mod/quiz:preview', $context)) {
+            require_capability('mod/quiz:attempt', $context);
+        }
+
+        \core\session\manager::write_close();
+
+        $attempt = null;
+        if ($attemptid > 0) {
+            $rec = $DB->get_record('quiz_attempts', ['id' => $attemptid]);
+            if ($rec && (int) $rec->userid === (int) $USER->id && (int) $rec->quiz === (int) $quiz->id) {
+                $attempt = $rec;
+            }
+        }
+
+        $ts = $now ?? time();
+        $late = penalty_manager::evaluate_late_entry($quiz, (int) $cm->id, (int) $USER->id, null, $ts, $attempt);
+
+        return [
+            'status'      => 'ok',
+            'action'      => 'lateentrystatus',
+            'cmid'        => (int) $cm->id,
+            'quizid'      => (int) $quiz->id,
+            'enabled'     => !empty($late['enabled']),
+            'blocked'     => !empty($late['blocked']),
+            'approved'    => !empty($late['approved']),
+            'deadline'    => (int) ($late['deadline'] ?? 0),
+            'lateseconds' => (int) ($late['lateseconds'] ?? 0),
+            'servernow'   => $ts,
         ];
     }
 

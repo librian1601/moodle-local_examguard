@@ -59,6 +59,8 @@ class backup_local_examguard_plugin extends backup_local_plugin {
             'lang',
             'tokenenabled',
             'tokeninterval',
+            'lateentryenabled',
+            'lateentryminutes',
         ]);
         $pluginwrapper->add_child($examguardquiz);
 

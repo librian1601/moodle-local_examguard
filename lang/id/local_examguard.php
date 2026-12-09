@@ -56,6 +56,10 @@ $string['tokenenabled'] = 'Wajibkan Token Masuk Ulang saat keluar halaman ujian'
 $string['tokenenabled_desc'] = 'Pengaturan bawaan kuis. Bila aktif, siswa yang meninggalkan halaman ujian aktif (melalui tombol Back, URL bar, breadcrumb, logout, atau menutup tab lalu masuk lagi) akan dikunci di gerbang Token Masuk Ulang hingga memasukkan token pengawas aktif atau dibuka oleh pengawas.';
 $string['tokeninterval'] = 'Interval rotasi Token Masuk Ulang (detik)';
 $string['tokeninterval_desc'] = 'Masa berlaku bawaan tiap Token Masuk Ulang dalam detik (minimal 60, bawaan 300 = 5 menit). Deterministik lintas server load-balancer tanpa memerlukan cron.';
+$string['lateentryenabled'] = 'Aktifkan batas terlambat masuk ujian secara bawaan';
+$string['lateentryenabled_desc'] = 'Pengaturan bawaan kuis. Bila aktif pada kuis yang memiliki waktu buka (Open the quiz), siswa yang masuk melewati batas waktu akan diblokir hingga pengawas mencocokkan daftar kehadiran dan membukakan akses.';
+$string['lateentryminutes'] = 'Batas waktu terlambat masuk bawaan (menit)';
+$string['lateentryminutes_desc'] = 'Jumlah menit bawaan setelah waktu mulai kuis (menghormati override grup/pengguna) agar siswa dapat masuk tanpa izin pengawas. Bawaan 10 menit.';
 
 // Settings: DOM poisoning.
 $string['settingsheading_dom'] = 'Racun asisten AI dan penyalin DOM';
@@ -130,6 +134,8 @@ $string['eventtype_manualunlock'] = 'Dibuka manual';
 $string['eventtype_manualreset'] = 'Penalti di-reset oleh pengawas';
 $string['eventtype_attemptleave'] = 'Keluar halaman ujian (diblokir)';
 $string['eventtype_tokenunlock'] = 'Dibuka dengan Token Masuk Ulang';
+$string['eventtype_lateentry'] = 'Diblokir: Terlambat masuk ujian';
+$string['eventtype_lateentryallow'] = 'Akses masuk terlambat dibuka pengawas';
 $string['eventtype_unknown'] = 'Lainnya';
 
 // JavaScript strings (disuntikkan sebagai JSON ke halaman pengerjaan).
@@ -184,6 +190,12 @@ $string['quiz_tokenenabled_help']   = 'Bila diaktifkan, jika siswa meninggalkan 
 $string['quiz_tokeninterval']       = 'Interval rotasi Token Masuk Ulang (detik)';
 $string['quiz_tokeninterval_desc']  = 'Seberapa sering Token Masuk Ulang berganti otomatis dalam detik (minimal 60, bawaan 300 = 5 menit).';
 $string['quiz_tokeninterval_help']  = 'Durasi dalam detik sebelum Token Masuk Ulang 6 karakter berganti otomatis. Minimal 60 detik; bawaan 300 detik (5 menit).';
+$string['quiz_lateentryenabled']      = 'Aktifkan batas terlambat masuk ujian (Late Entry)';
+$string['quiz_lateentryenabled_desc'] = 'Memblokir siswa yang masuk kuis melewati batas waktu keterlambatan hingga dibukakan akses oleh pengawas.';
+$string['quiz_lateentryenabled_help'] = 'Memerlukan pengaturan waktu buka kuis ("Open the quiz") aktif (otomatis menghormati Group/User Override). Siswa yang masuk melewati batas waktu akan diblokir dan diminta melapor ke pengawas untuk pencocokan daftar kehadiran.';
+$string['quiz_lateentryminutes']      = 'Batas waktu terlambat masuk setelah ujian dibuka (menit)';
+$string['quiz_lateentryminutes_desc'] = 'Batas maksimal menit setelah waktu buka kuis untuk masuk ujian (minimal 1, bawaan 10 menit).';
+$string['quiz_lateentryminutes_help'] = 'Jumlah menit setelah waktu buka kuis (termasuk override grup/pengguna) sebelum siswa yang terlambat diblokir dan wajib melapor ke pengawas.';
 $string['domswap_placeholder']      = '[Akses Soal Ditutup Sementara oleh Sistem Keamanan Ujian - Kembalikan Fokus ke Layar Ujian]';
 $string['duplicatetab_title']       = 'Ujian Sedang Dibuka di Tab Lain';
 $string['duplicatetab_desc']        = 'Anda sudah membuka ujian ini di tab lain. Silakan kembali ke tab ujian yang sedang berjalan, atau tutup tab tersebut lalu klik tombol di bawah untuk melanjutkan di sini.';
@@ -223,6 +235,24 @@ $string['tokengate_empty']                = 'Silakan masukkan kode Token Masuk U
 $string['tokengate_invalid']              = 'Token Masuk Ulang tidak valid atau sudah kedaluwarsa. Minta token aktif terbaru kepada pengawas.';
 $string['tokengate_ratelimited']          = 'Terlalu banyak percobaan token salah. Tunggu {$a} detik sebelum mencoba lagi.';
 $string['tokengate_autounlock_hint']      = 'Jika pengawas menekan tombol Reset Penalty / Buka Kunci di dasbor pengawas, halaman ini akan otomatis mengembalikan Anda ke ujian.';
+
+// Batas terlambat masuk ujian (gerbang siswa & dasbor pengawas).
+$string['lateentry_title']                = 'Akses Ujian Diblokir — Terlambat Masuk';
+$string['lateentry_alert']                = 'Anda telat memasuki ujian, terindikasi berbuat curang. Lapor ke pengawas untuk membukakan akses dengan mencocokkan daftar kehadiran.';
+$string['lateentry_deadline_info']        = 'Batas waktu masuk ujian: {$a}';
+$string['lateentry_delay_info']           = 'Keterlambatan tercatat: {$a}';
+$string['lateentry_autounlock_hint']      = 'Jika pengawas telah mencocokkan daftar kehadiran dan membukakan akses dari dasbor pengawas, halaman ini akan otomatis mengarahkan Anda ke ujian.';
+$string['lateentry_check_btn']            = 'Periksa Status Akses';
+$string['lateentry_back_course']          = 'Kembali ke Kursus';
+$string['lateentry_panel_heading']        = 'Terlambat Masuk Ujian (Menunggu Verifikasi Pengawas)';
+$string['lateentry_panel_badge']          = 'Menunggu: {$a} siswa';
+$string['lateentry_panel_empty']          = 'Tidak ada siswa yang sedang terblokir karena terlambat masuk.';
+$string['lateentry_th_delay']             = 'Keterlambatan';
+$string['lateentry_th_recorded']          = 'Waktu tercatat';
+$string['lateentry_approve_btn']          = 'Buka Akses';
+$string['lateentry_approve_confirm']      = 'Buka akses masuk ujian untuk {$a} setelah mencocokkan daftar kehadiran?';
+$string['lateentry_approve_done']         = 'Akses masuk terlambat berhasil dibuka untuk {$a}.';
+$string['lateentry_approve_failed']       = 'Gagal membuka akses masuk terlambat untuk siswa ini.';
 $string['proctortoken_heading']           = 'Token Masuk Ulang (Re-entry Token)';
 $string['proctortoken_subtitle']          = 'Berikan kode ini hanya kepada peserta terverifikasi yang terkunci karena keluar halaman ujian.';
 $string['proctortoken_countdown']         = 'Berganti otomatis dalam {$a}';
@@ -357,5 +387,13 @@ $string['privacy:metadata:local_examguard_penalty:firstpenalty'] = 'Timestamp hu
 $string['privacy:metadata:local_examguard_penalty:lastpenalty'] = 'Timestamp hukuman terbaru yang tercatat pada attempt ini.';
 $string['privacy:metadata:local_examguard_penalty:tokenlocked'] = 'Apakah attempt sedang terkunci menunggu Token Masuk Ulang dari pengawas.';
 $string['privacy:metadata:local_examguard_penalty:tokenlocktime'] = 'Timestamp saat attempt dikunci menunggu Token Masuk Ulang.';
+$string['privacy:metadata:local_examguard_lateentry'] = 'Catatan blokir terlambat masuk ujian dan persetujuan pengawas per kuis.';
+$string['privacy:metadata:local_examguard_lateentry:userid'] = 'Siswa yang mencoba masuk ujian melewati batas waktu masuk.';
+$string['privacy:metadata:local_examguard_lateentry:status'] = 'Status persetujuan (0 = terblokir menunggu verifikasi, 1 = dibuka oleh pengawas).';
+$string['privacy:metadata:local_examguard_lateentry:lateseconds'] = 'Jumlah detik keterlambatan melewati batas masuk saat diblokir.';
+$string['privacy:metadata:local_examguard_lateentry:approvedby'] = 'ID pengguna pengawas/guru yang membuka akses masuk terlambat.';
+$string['privacy:metadata:local_examguard_lateentry:timeapproved'] = 'Timestamp saat akses masuk terlambat dibuka.';
+$string['privacy:metadata:local_examguard_lateentry:timecreated'] = 'Timestamp saat blokir terlambat masuk pertama kali dicatat.';
 $string['privacy:path:logs'] = 'Pelanggaran ExamGuard';
 $string['privacy:path:penalty'] = 'State hukuman ExamGuard';
+$string['privacy:path:lateentry'] = 'Catatan terlambat masuk ExamGuard';

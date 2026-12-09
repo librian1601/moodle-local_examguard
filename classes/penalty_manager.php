@@ -63,6 +63,12 @@ class penalty_manager {
     /** @var string Event type: student unlocked a token-locked attempt with a valid rotating Re-entry Token. */
     const EVENT_TOKENUNLOCK = 'tokenunlock';
 
+    /** @var string Event type: student attempted to enter an exam past the configured late-entry deadline. */
+    const EVENT_LATEENTRY = 'lateentry';
+
+    /** @var string Event type: proctor/teacher unlocked late-entry access after attendance verification. */
+    const EVENT_LATEENTRYALLOW = 'lateentryallow';
+
     /** @var int Default penalty duration in seconds. */
     const DEFAULT_PENALTYSECONDS = 120;
 
@@ -92,6 +98,12 @@ class penalty_manager {
 
     /** @var int Grace window in seconds at the start of a new bucket accepting the previous bucket's token. */
     const TOKEN_GRACE_SECONDS = 20;
+
+    /** @var int Default allowed late-entry window after quiz opens, in minutes. */
+    const DEFAULT_LATEENTRYMINUTES = 10;
+
+    /** @var int Minimum allowed late-entry window in minutes. */
+    const MIN_LATEENTRYMINUTES = 1;
 
     /**
      * Read an integer setting with a default that also works before the settings page was saved.
@@ -186,6 +198,9 @@ class penalty_manager {
             return true;
         }
         if ($DB->record_exists('local_examguard_penalty', ['quizid' => $quizid])) {
+            return true;
+        }
+        if ($DB->record_exists('local_examguard_lateentry', ['quizid' => $quizid])) {
             return true;
         }
 
@@ -299,6 +314,8 @@ class penalty_manager {
             self::EVENT_MANUALRESET,
             self::EVENT_ATTEMPTLEAVE,
             self::EVENT_TOKENUNLOCK,
+            self::EVENT_LATEENTRY,
+            self::EVENT_LATEENTRYALLOW,
         ];
 
         return in_array($eventtype, $allowed, true) ? $eventtype : self::EVENT_TABSWITCH;
@@ -2122,6 +2139,517 @@ class penalty_manager {
     }
 
     /**
+     * Acquire a cluster-safe distributed lock for per-quiz/user late-entry updates.
+     *
+     * @param int $quizid quiz id.
+     * @param int $userid student user id.
+     * @param int $timeout lock wait timeout in seconds.
+     * @return \core\lock\lock
+     */
+    protected static function acquire_late_entry_lock(int $quizid, int $userid, int $timeout = 5): \core\lock\lock {
+        $lockfactory = \core\lock\lock_config::get_lock_factory('local_examguard');
+        $lock = $lockfactory->get_lock('lateentry_' . $quizid . '_' . $userid, $timeout);
+        if (!$lock) {
+            throw new \moodle_exception('errorunknown', 'local_examguard');
+        }
+        return $lock;
+    }
+
+    /**
+     * Resolve effective quiz open and close timestamps for a student, honouring Moodle
+     * User Overrides and Group Overrides.
+     *
+     * @param \stdClass $quiz quiz row.
+     * @param int $userid student user id.
+     * @return array{timeopen:int,timeclose:int}
+     */
+    public static function get_effective_quiz_schedule(\stdClass $quiz, int $userid): array {
+        global $CFG;
+
+        $timeopen = (int) ($quiz->timeopen ?? 0);
+        $timeclose = (int) ($quiz->timeclose ?? 0);
+
+        if ($userid > 0 && !empty($quiz->id) && !empty($quiz->course)) {
+            try {
+                if (!function_exists('quiz_update_effective_access')
+                        && file_exists($CFG->dirroot . '/mod/quiz/lib.php')) {
+                    require_once($CFG->dirroot . '/mod/quiz/lib.php');
+                }
+                if (function_exists('quiz_update_effective_access')) {
+                    $effective = quiz_update_effective_access(clone $quiz, $userid);
+                    $timeopen = (int) ($effective->timeopen ?? $timeopen);
+                    $timeclose = (int) ($effective->timeclose ?? $timeclose);
+                }
+            } catch (\Throwable $e) {
+                debugging('local_examguard: could not resolve effective quiz schedule: ' . $e->getMessage(), DEBUG_DEVELOPER);
+            }
+        }
+
+        return [
+            'timeopen'  => $timeopen,
+            'timeclose' => $timeclose,
+        ];
+    }
+
+    /**
+     * Check whether the student already has a finished real attempt or an attempt started on time.
+     *
+     * Compensates for ExamGuard timer freezing (frozenseconds) so an on-time student whose
+     * attempt timestart was shifted forward by a penalty freeze is never falsely flagged.
+     *
+     * @param int $quizid quiz id.
+     * @param int $userid student user id.
+     * @param int $deadline allowed entry deadline epoch.
+     * @return bool
+     */
+    public static function user_has_ontime_or_finished_attempt(int $quizid, int $userid, int $deadline): bool {
+        global $DB;
+
+        if ($quizid <= 0 || $userid <= 0) {
+            return false;
+        }
+
+        $sql = "SELECT qa.id, qa.state, qa.timestart, COALESCE(p.frozenseconds, 0) AS frozenseconds
+                  FROM {quiz_attempts} qa
+             LEFT JOIN {local_examguard_penalty} p
+                    ON p.attemptid = qa.id AND p.userid = qa.userid
+                 WHERE qa.quiz = :quizid
+                   AND qa.userid = :userid
+                   AND qa.preview = 0";
+        $attempts = $DB->get_records_sql($sql, [
+            'quizid' => $quizid,
+            'userid' => $userid,
+        ]);
+
+        foreach ($attempts as $att) {
+            if ((string) $att->state === 'finished') {
+                return true;
+            }
+            $truestart = max(0, (int) $att->timestart - (int) $att->frozenseconds);
+            if ($truestart > 0 && $truestart <= $deadline) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Evaluate whether a student should be blocked by the per-quiz Late Entry Guard.
+     *
+     * Honours site-wide switch, per-quiz toggle, Moodle User/Group Overrides, teachers/proctors,
+     * proctor attendance approvals, closed quizzes, and existing on-time/finished attempts.
+     *
+     * @param \stdClass $quiz quiz row.
+     * @param int $cmid course module id.
+     * @param int $userid student user id.
+     * @param \stdClass|null $quizcfg optional preloaded local_examguard_quiz row.
+     * @param int|null $now optional server timestamp override for testing.
+     * @param \stdClass|null $attempt optional specific quiz_attempts row being accessed.
+     * @return array{blocked:bool,enabled:bool,approved:bool,timeopen:int,timeclose:int,deadline:int,minutes:int,lateseconds:int,record:\stdClass|null}
+     */
+    public static function evaluate_late_entry(\stdClass $quiz, int $cmid, int $userid,
+            ?\stdClass $quizcfg = null, ?int $now = null, ?\stdClass $attempt = null): array {
+        global $DB;
+
+        $now = $now ?? time();
+        $result = [
+            'blocked'     => false,
+            'enabled'     => false,
+            'approved'    => false,
+            'timeopen'    => (int) ($quiz->timeopen ?? 0),
+            'timeclose'   => (int) ($quiz->timeclose ?? 0),
+            'deadline'    => 0,
+            'minutes'     => 0,
+            'lateseconds' => 0,
+            'record'      => null,
+        ];
+
+        if ($userid <= 0 || is_siteadmin($userid) || !self::setting_bool('enabled', true)) {
+            return $result;
+        }
+
+        if ($quizcfg === null) {
+            $quizcfg = self::get_quiz_config((int) $quiz->id);
+        }
+        if ($quizcfg === null || (int) ($quizcfg->lateentryenabled ?? 0) !== 1) {
+            return $result;
+        }
+
+        // Teachers, previewers and proctors are never blocked by Late Entry Guard.
+        if ($cmid > 0) {
+            $modctx = \context_module::instance($cmid, IGNORE_MISSING);
+            if ($modctx && (has_capability('mod/quiz:preview', $modctx, $userid)
+                    || has_capability('local/examguard:viewreport', $modctx, $userid)
+                    || has_capability('local/examguard:manage', $modctx, $userid))) {
+                return $result;
+            }
+        }
+
+        $minutes = max(
+            self::MIN_LATEENTRYMINUTES,
+            (int) ($quizcfg->lateentryminutes ?? self::setting_int('lateentryminutes', self::DEFAULT_LATEENTRYMINUTES))
+        );
+        $schedule = self::get_effective_quiz_schedule($quiz, $userid);
+        $timeopen = (int) $schedule['timeopen'];
+        $timeclose = (int) $schedule['timeclose'];
+
+        $result['enabled'] = true;
+        $result['timeopen'] = $timeopen;
+        $result['timeclose'] = $timeclose;
+        $result['minutes'] = $minutes;
+
+        // Without an open time configured on the quiz (or user/group override), cannot calculate lateness.
+        if ($timeopen <= 0) {
+            return $result;
+        }
+
+        $deadline = $timeopen + ($minutes * 60);
+        $result['deadline'] = $deadline;
+
+        $record = $DB->get_record('local_examguard_lateentry', [
+            'quizid' => (int) $quiz->id,
+            'userid' => $userid,
+        ]);
+        if ($record) {
+            $result['record'] = $record;
+            if ((int) $record->status === 1) {
+                $result['approved'] = true;
+                return $result;
+            }
+        }
+
+        // Evaluating a specific attempt (attempt.php, summary.php, view.php with inprogress attempt, or attempt_started).
+        if ($attempt !== null) {
+            if (!empty($attempt->preview) || (string) ($attempt->state ?? '') === 'finished') {
+                return $result;
+            }
+            $state = self::get_state((int) $attempt->id, $userid);
+            $frozen = $state ? (int) $state->frozenseconds : 0;
+            $truestart = max(0, (int) $attempt->timestart - $frozen);
+            if ($truestart > $deadline) {
+                $result['blocked'] = true;
+                $result['lateseconds'] = max(1, $truestart - $deadline);
+            }
+            return $result;
+        }
+
+        // Quiz has already closed: let Moodle show its standard closed notice instead of creating late-entry blocks.
+        if ($timeclose > 0 && $now > $timeclose) {
+            return $result;
+        }
+
+        // Still within allowed entry window (or quiz has not opened yet).
+        if ($now <= $deadline) {
+            return $result;
+        }
+
+        // Student already entered on time or already finished the exam.
+        if (self::user_has_ontime_or_finished_attempt((int) $quiz->id, $userid, $deadline)) {
+            return $result;
+        }
+
+        $result['blocked'] = true;
+        $result['lateseconds'] = max(1, $now - $deadline);
+        return $result;
+    }
+
+    /**
+     * Record (idempotently) a pending Late Entry Guard block for a student on a quiz.
+     *
+     * Inserts one 'lateentry' audit log row on the initial block; subsequent page reloads
+     * update attemptid/timemodified without spamming the audit log or overwriting approvals.
+     *
+     * @param \stdClass $quiz quiz row.
+     * @param \stdClass $cm course module row.
+     * @param int $userid student user id.
+     * @param int $lateseconds seconds past the allowed entry deadline.
+     * @param int $attemptid optional attempt id if an attempt was created via bypass.
+     * @param int|null $now optional server timestamp override.
+     * @return \stdClass persisted local_examguard_lateentry row.
+     */
+    public static function record_late_entry_block(\stdClass $quiz, \stdClass $cm, int $userid,
+            int $lateseconds, int $attemptid = 0, ?int $now = null): \stdClass {
+        global $DB;
+
+        $now = $now ?? time();
+        $quizid = (int) $quiz->id;
+        $courseid = (int) $quiz->course;
+        $cmid = (int) $cm->id;
+        $lateseconds = max(1, $lateseconds);
+
+        $lock = self::acquire_late_entry_lock($quizid, $userid, 5);
+        try {
+            $transaction = $DB->start_delegated_transaction();
+            try {
+                $existing = $DB->get_record('local_examguard_lateentry', [
+                    'quizid' => $quizid,
+                    'userid' => $userid,
+                ]);
+
+                if ($existing) {
+                    if ((int) $existing->status === 1) {
+                        $transaction->allow_commit();
+                        return $existing;
+                    }
+                    $dirty = false;
+                    if ($attemptid > 0 && (int) $existing->attemptid !== $attemptid) {
+                        $existing->attemptid = $attemptid;
+                        $dirty = true;
+                    }
+                    if ($cmid > 0 && (int) $existing->cmid !== $cmid) {
+                        $existing->cmid = $cmid;
+                        $dirty = true;
+                    }
+                    if ((int) $existing->lateseconds <= 0) {
+                        $existing->lateseconds = $lateseconds;
+                        $dirty = true;
+                    }
+                    if ($dirty) {
+                        $existing->timemodified = $now;
+                        $DB->update_record('local_examguard_lateentry', $existing);
+                    }
+                    $transaction->allow_commit();
+                    return $existing;
+                }
+
+                $rec = (object) [
+                    'userid'       => $userid,
+                    'courseid'     => $courseid,
+                    'cmid'         => $cmid,
+                    'quizid'       => $quizid,
+                    'attemptid'    => max(0, $attemptid),
+                    'status'       => 0,
+                    'lateseconds'  => $lateseconds,
+                    'approvedby'   => 0,
+                    'timeapproved' => 0,
+                    'timecreated'  => $now,
+                    'timemodified' => $now,
+                ];
+                $rec->id = (int) $DB->insert_record('local_examguard_lateentry', $rec);
+
+                $useragent = '';
+                if (!empty($_SERVER['HTTP_USER_AGENT'])) {
+                    $useragent = \core_text::substr(clean_param($_SERVER['HTTP_USER_AGENT'], PARAM_TEXT), 0, 512);
+                }
+
+                $log = (object) [
+                    'userid'         => $userid,
+                    'courseid'       => $courseid,
+                    'cmid'           => $cmid,
+                    'quizid'         => $quizid,
+                    'attemptid'      => max(0, $attemptid),
+                    'eventtype'      => self::EVENT_LATEENTRY,
+                    'violationcount' => 0,
+                    'penaltyuntil'   => 0,
+                    'ipaddress'      => getremoteaddr(),
+                    'useragent'      => $useragent,
+                    'extra'          => json_encode([
+                        'lateseconds' => $lateseconds,
+                        'source'      => ($attemptid > 0) ? 'attempt' : 'view',
+                    ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+                    'timecreated'    => $now,
+                ];
+                $DB->insert_record('local_examguard_logs', $log);
+
+                $transaction->allow_commit();
+                return $rec;
+            } catch (\Throwable $e) {
+                $transaction->rollback($e);
+            }
+        } finally {
+            $lock->release();
+        }
+    }
+
+    /**
+     * Approve (unlock) late exam entry for a student after proctor attendance verification.
+     *
+     * Sets status = 1 in local_examguard_lateentry and writes a 'lateentryallow' audit log row.
+     *
+     * @param int $quizid quiz id.
+     * @param int $userid student user id.
+     * @param int $actorid proctor/teacher user id performing the approval.
+     * @param int $courseid optional course id override.
+     * @param int $cmid optional cmid override.
+     * @param int|null $now optional server timestamp override.
+     * @return bool true on success.
+     */
+    public static function approve_late_entry(int $quizid, int $userid, int $actorid,
+            int $courseid = 0, int $cmid = 0, ?int $now = null): bool {
+        global $DB;
+
+        if ($quizid <= 0 || $userid <= 0) {
+            return false;
+        }
+
+        $now = $now ?? time();
+        $lock = self::acquire_late_entry_lock($quizid, $userid, 5);
+        try {
+            $transaction = $DB->start_delegated_transaction();
+            try {
+                $existing = $DB->get_record('local_examguard_lateentry', [
+                    'quizid' => $quizid,
+                    'userid' => $userid,
+                ]);
+
+                if ($courseid <= 0 || $cmid <= 0) {
+                    if ($existing) {
+                        $courseid = $courseid > 0 ? $courseid : (int) $existing->courseid;
+                        $cmid = $cmid > 0 ? $cmid : (int) $existing->cmid;
+                    }
+                    if ($courseid <= 0 || $cmid <= 0) {
+                        $quiz = $DB->get_record('quiz', ['id' => $quizid]);
+                        if ($quiz) {
+                            $courseid = $courseid > 0 ? $courseid : (int) $quiz->course;
+                            if ($cmid <= 0) {
+                                $cm = get_coursemodule_from_instance('quiz', $quiz->id, $quiz->course, false, IGNORE_MISSING);
+                                $cmid = $cm ? (int) $cm->id : 0;
+                            }
+                        }
+                    }
+                }
+
+                $attemptid = $existing ? (int) $existing->attemptid : 0;
+                $lateseconds = $existing ? (int) $existing->lateseconds : 0;
+
+                if ($existing) {
+                    if ((int) $existing->status === 1) {
+                        $transaction->allow_commit();
+                        return true;
+                    }
+                    $existing->status = 1;
+                    $existing->approvedby = $actorid;
+                    $existing->timeapproved = $now;
+                    $existing->timemodified = $now;
+                    if ($cmid > 0 && empty($existing->cmid)) {
+                        $existing->cmid = $cmid;
+                    }
+                    $DB->update_record('local_examguard_lateentry', $existing);
+                } else {
+                    $rec = (object) [
+                        'userid'       => $userid,
+                        'courseid'     => $courseid,
+                        'cmid'         => $cmid,
+                        'quizid'       => $quizid,
+                        'attemptid'    => 0,
+                        'status'       => 1,
+                        'lateseconds'  => 0,
+                        'approvedby'   => $actorid,
+                        'timeapproved' => $now,
+                        'timecreated'  => $now,
+                        'timemodified' => $now,
+                    ];
+                    $DB->insert_record('local_examguard_lateentry', $rec);
+                }
+
+                $log = (object) [
+                    'userid'         => $userid,
+                    'courseid'       => $courseid,
+                    'cmid'           => $cmid,
+                    'quizid'         => $quizid,
+                    'attemptid'      => $attemptid,
+                    'eventtype'      => self::EVENT_LATEENTRYALLOW,
+                    'violationcount' => 0,
+                    'penaltyuntil'   => 0,
+                    'ipaddress'      => getremoteaddr(),
+                    'useragent'      => '',
+                    'extra'          => json_encode([
+                        'actorid'     => $actorid,
+                        'action'      => 'lateentryallow',
+                        'lateseconds' => $lateseconds,
+                    ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+                    'timecreated'    => $now,
+                ];
+                $DB->insert_record('local_examguard_logs', $log);
+
+                $transaction->allow_commit();
+                return true;
+            } catch (\Throwable $e) {
+                $transaction->rollback($e);
+            }
+        } finally {
+            $lock->release();
+        }
+    }
+
+    /**
+     * Fetch students currently blocked by Late Entry Guard (status = 0) awaiting proctor verification.
+     *
+     * @param int $courseid optional course filter (0 = all).
+     * @param int $quizid optional quiz filter (0 = all).
+     * @param string $search optional search string matching student name, username, email or idnumber.
+     * @return array list of pending late-entry records.
+     */
+    public static function get_pending_late_entries(int $courseid = 0, int $quizid = 0, string $search = ''): array {
+        global $DB;
+
+        $where = 'le.status = 0 AND u.deleted = 0';
+        $params = [];
+
+        if ($courseid > 0) {
+            $where .= ' AND le.courseid = :courseid';
+            $params['courseid'] = $courseid;
+        }
+        if ($quizid > 0) {
+            $where .= ' AND le.quizid = :quizid';
+            $params['quizid'] = $quizid;
+        }
+        $search = trim($search);
+        if ($search !== '') {
+            $like = '%' . $DB->sql_like_escape($search) . '%';
+            $where .= ' AND ('
+                . $DB->sql_like($DB->sql_fullname('u.firstname', 'u.lastname'), ':lefullname', false)
+                . ' OR ' . $DB->sql_like('u.username', ':leusername', false)
+                . ' OR ' . $DB->sql_like('u.email', ':leemail', false)
+                . ' OR ' . $DB->sql_like('u.idnumber', ':leidnumber', false)
+                . ')';
+            $params['lefullname'] = $like;
+            $params['leusername'] = $like;
+            $params['leemail'] = $like;
+            $params['leidnumber'] = $like;
+        }
+
+        $sql = "SELECT le.id, le.userid, le.courseid, le.cmid, le.quizid, le.attemptid,
+                       le.status, le.lateseconds, le.timecreated, le.timemodified,
+                       u.firstname, u.lastname, u.firstnamephonetic, u.lastnamephonetic,
+                       u.middlename, u.alternatename, u.username, u.email, u.idnumber,
+                       q.name AS quizname, c.fullname AS coursename
+                  FROM {local_examguard_lateentry} le
+                  JOIN {user} u ON u.id = le.userid
+                  JOIN {quiz} q ON q.id = le.quizid
+                  JOIN {course} c ON c.id = le.courseid
+                 WHERE $where
+              ORDER BY le.timecreated DESC, u.lastname ASC, u.firstname ASC";
+
+        return array_values($DB->get_records_sql($sql, $params));
+    }
+
+    /**
+     * Count pending Late Entry Guard blocks (status = 0) matching the optional courseid/quizid filter.
+     *
+     * @param int $courseid optional course filter (0 = all).
+     * @param int $quizid optional quiz filter (0 = all).
+     * @return int
+     */
+    public static function count_pending_late_entries(int $courseid = 0, int $quizid = 0): int {
+        global $DB;
+
+        $where = 'status = 0';
+        $params = [];
+        if ($courseid > 0) {
+            $where .= ' AND courseid = :courseid';
+            $params['courseid'] = $courseid;
+        }
+        if ($quizid > 0) {
+            $where .= ' AND quizid = :quizid';
+            $params['quizid'] = $quizid;
+        }
+
+        return (int) $DB->count_records_select('local_examguard_lateentry', $where, $params);
+    }
+
+    /**
      * Delete old logs, stale penalty state and any legacy penalty user preferences.
      *
      * @param int $retentiondays number of days to keep.
@@ -2167,6 +2695,11 @@ class penalty_manager {
             $DB->delete_records_select('user_preferences', "name $insql", $inparams);
         }
 
-        return ['logs' => $logs, 'states' => $states, 'preferences' => $prefs];
+        $lateentries = (int) $DB->count_records_select('local_examguard_lateentry', 'timemodified < ?', [$cutoff]);
+        if ($lateentries > 0) {
+            $DB->delete_records_select('local_examguard_lateentry', 'timemodified < ?', [$cutoff]);
+        }
+
+        return ['logs' => $logs, 'states' => $states, 'preferences' => $prefs, 'lateentries' => $lateentries];
     }
 }

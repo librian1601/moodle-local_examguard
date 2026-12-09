@@ -33,4 +33,8 @@ $observers = [
         'eventname' => '\core\event\user_loggedout',
         'callback' => '\local_examguard\observer::user_loggedout',
     ],
+    [
+        'eventname' => '\mod_quiz\event\attempt_started',
+        'callback' => '\local_examguard\observer::attempt_started',
+    ],
 ];
